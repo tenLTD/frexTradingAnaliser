@@ -12,10 +12,22 @@
       <div class="card-header">
         <p class="eyebrow">Welcome back</p>
         <h1 id="login-title">Sign in to your account</h1>
-        <p class="subtitle">Enter your email and password to continue.</p>
+        <p class="subtitle">Enter your username, email and password to continue.</p>
       </div>
 
       <form class="form" action="#" method="post">
+        <div class="field">
+          <label for="username">Username</label>
+          <input
+            type="text"
+            id="username"
+            name="username"
+            placeholder="Enter your username"
+            autocomplete="username"
+            required
+          >
+        </div>
+
         <div class="field">
           <label for="email">Email</label>
           <input
@@ -31,7 +43,7 @@
         <div class="field">
           <div class="label-row">
             <label for="password">Password</label>
-            <a class="link" href="#">Forgot password?</a>
+            <a class="link" href="forgot-password.html">Forgot password?</a>
           </div>
           <input
             type="password"
