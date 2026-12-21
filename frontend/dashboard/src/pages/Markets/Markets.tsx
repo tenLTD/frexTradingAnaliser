@@ -1,5 +1,5 @@
 ﻿import { useEffect, useMemo, useState } from 'react'
-import { getCandles, getInstrumentSummary, getInstruments, type Candle, type Instrument, type InstrumentSummary } from '../../services/api'
+import { getCandles, getInstrumentSummary, getInstruments, loadSampleData, type Candle, type Instrument, type InstrumentSummary } from '../../services/api'
 
 const TIMEFRAMES = ['M15', 'H1', 'H4', 'D1'] as const
 
@@ -10,26 +10,54 @@ export default function Markets() {
   const [candles, setCandles] = useState<Candle[]>([])
   const [summary, setSummary] = useState<InstrumentSummary | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [msg, setMsg] = useState<string | null>(null)
+  const [loadingSample, setLoadingSample] = useState(false)
+
+  const refresh = async (sym = symbol, tf = timeframe) => {
+    const [c, s] = await Promise.all([getCandles(sym, tf, 60), getInstrumentSummary(sym, tf)])
+    setCandles([...c].reverse())
+    setSummary(s)
+  }
 
   useEffect(() => { getInstruments().then((d) => { setItems(d); if (d[0] && !d.find(x=>x.symbol===symbol)) setSymbol(d[0].symbol) }).catch((e) => setError(e.message)) }, [])
   useEffect(() => {
     if (!symbol) return
-    getCandles(symbol, timeframe, 60).then((d) => setCandles([...d].reverse())).catch((e) => setError(e.message))
-    getInstrumentSummary(symbol, timeframe).then(setSummary).catch((e) => setError(e.message))
+    refresh(symbol, timeframe).catch((e) => setError(e.message))
   }, [symbol, timeframe])
 
   const latest = candles[candles.length - 1]
   const minLow = useMemo(() => candles.length ? Math.min(...candles.map(c => c.low)) : 0, [candles])
   const maxHigh = useMemo(() => candles.length ? Math.max(...candles.map(c => c.high)) : 1, [candles])
 
+  const onLoadSample = async () => {
+    setError(null); setMsg(null); setLoadingSample(true)
+    try {
+      const r = await loadSampleData('EURUSD_H1')
+      setMsg(`Loaded sample data (${r.imported} candles). This is historical test data only.`)
+      if (symbol !== 'EURUSD') setSymbol('EURUSD')
+      if (timeframe !== 'H1') setTimeframe('H1')
+      await refresh('EURUSD', 'H1')
+    } catch (e: any) {
+      setError(e.message)
+    } finally {
+      setLoadingSample(false)
+    }
+  }
+
   return (
     <div className="space-y-4">
-      <div>
-        <h2 className="text-lg font-semibold">Markets</h2>
-        <p className="text-sm text-muted">Instrument registry and stored historical data only. No live feed connected.</p>
+      <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
+        <div>
+          <h2 className="text-lg font-semibold">Markets</h2>
+          <p className="text-sm text-muted">Instrument registry and stored historical data only. No live feed connected.</p>
+        </div>
+        <button className="rounded-md border border-line bg-white px-3 py-2 text-sm disabled:opacity-60" onClick={onLoadSample} disabled={loadingSample}>
+          {loadingSample ? 'Loading sample...' : 'Load sample test data (EURUSD H1)'}
+        </button>
       </div>
 
       {error && <div className="rounded-md border border-red-200 bg-red-50 px-4 py-3 text-sm text-bad">Data load error: {error}</div>}
+      {msg && <div className="rounded-md border border-green-200 bg-green-50 px-4 py-3 text-sm text-good">{msg}</div>}
 
       <div className="grid gap-4 lg:grid-cols-3">
         <div className="rounded-lg border border-line bg-surface p-4 lg:col-span-2 space-y-4">
@@ -62,7 +90,7 @@ export default function Markets() {
             </div>
           ) : (
             <div className="rounded-md border border-line bg-base p-6 text-sm text-muted">
-              No historical candles stored for {symbol} ({timeframe}). Import validated CSV via API to view data.
+              No historical candles stored for {symbol} ({timeframe}). Click “Load sample test data” for testing, or import validated CSV via API.
             </div>
           )}
         </div>
@@ -73,10 +101,11 @@ export default function Markets() {
             <div className="flex justify-between gap-3"><dt className="text-muted">Symbol</dt><dd className="font-medium">{symbol}</dd></div>
             <div className="flex justify-between gap-3"><dt className="text-muted">Timeframe</dt><dd className="font-medium">{timeframe}</dd></div>
             <div className="flex justify-between gap-3"><dt className="text-muted">Candles</dt><dd className="font-medium">{summary?.candle_count ?? 0}</dd></div>
-            <div className="flex justify-between gap-3"><dt className="text-muted">Latest</dt><dd className="font-medium">{latest ? new Date(latest.timestamp).toLocaleString() : '—'}</dd></div>
+            <div className="flex justify-between gap-3"><dt className="text-muted">Latest</dt><dd className="font-medium">{latest ? new Date(latest.timestamp).toLocaleString() : '-'}</dd></div>
             <div className="flex justify-between gap-3"><dt className="text-muted">Freshness</dt><dd className="font-medium">{summary?.is_stale ? 'stale/historical' : 'unknown'}</dd></div>
           </dl>
           <p className="mt-3 text-xs text-muted">{summary?.freshness_note || 'No data summary.'}</p>
+          <p className="mt-3 text-xs text-muted">Testing note: bundled CSV is historical sample data only. It is removed from live use when real broker/data feeds are connected.</p>
         </div>
       </div>
 

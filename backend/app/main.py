@@ -14,6 +14,7 @@ from app.api.trading_metrics import router as trading_metrics_router
 from app.api.backtest import router as backtest_router
 from app.api.trading_monitor import router as trading_monitor_router
 from app.api.ai import router as ai_router
+from app.api.data_samples import router as data_samples_router
 
 from app.services.data_sources import ensure_seed_data
 
@@ -51,6 +52,7 @@ def create_app() -> FastAPI:
     app.include_router(backtest_router, prefix="/api")
     app.include_router(trading_monitor_router, prefix="/api")
     app.include_router(ai_router, prefix="/api")
+    app.include_router(data_samples_router, prefix="/api")
     return app
 
 

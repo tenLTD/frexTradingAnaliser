@@ -118,6 +118,13 @@ export const getTechnicalAnalysis = (symbol: string, timeframe: string) =>
   get<TechnicalAnalysis>('/api/analysis/technical?symbol=' + encodeURIComponent(symbol) + '&timeframe=' + encodeURIComponent(timeframe))
 export const getInstrumentContext = (symbol: string) =>
   get<InstrumentContext>('/api/analysis/context?symbol=' + encodeURIComponent(symbol))
+
+export async function loadSampleData(key = 'EURUSD_H1') {
+  const res = await fetch(API_BASE + '/api/data/samples/load?key=' + encodeURIComponent(key), { method: 'POST' })
+  const body = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(body?.detail || 'Failed to load sample data')
+  return body as { ok: boolean; key: string; imported: number; skipped_duplicates: number; rejected: number }
+}
 export const getIntelOverview = (symbol: string) =>
   get<IntelOverview>('/api/intel/overview?symbol=' + encodeURIComponent(symbol) + '&limit=20')
 export const getTradingPlan = (symbol: string, timeframe: string) =>
