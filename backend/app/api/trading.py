@@ -1,0 +1,154 @@
+﻿from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy.orm import Session
+from app.core.config import settings
+from app.database.session import get_db
+from app.database.models import Instrument, MarketCandle, Order, Position, Trade
+from app.services.data_sources import ensure_seed_data
+from app.services.technical_analysis import compute_indicators
+from app.services.decision_engine import generate_basic_plan
+from app.services.risk_engine import evaluate_trade_risk
+from app.services.paper_broker import place_paper_market_order, close_paper_position
+from app.services.system_state import is_emergency_stop_active
+from app.schemas.trading import PaperOrderCreate, OrderOut, PositionOut, TradeOut
+
+router = APIRouter(prefix="/trading", tags=["trading"])
+
+
+@router.get("/plan")
+def trading_plan(symbol: str = Query(..., min_length=3), timeframe: str = Query("H1"), db: Session = Depends(get_db)):
+    ensure_seed_data(db)
+    sym = symbol.upper().strip()
+    inst = db.query(Instrument).filter(Instrument.symbol == sym).first()
+    if not inst:
+        raise HTTPException(status_code=404, detail="Instrument not found")
+    rows = (
+        db.query(MarketCandle)
+        .filter(MarketCandle.instrument_symbol == sym, MarketCandle.timeframe == timeframe)
+        .order_by(MarketCandle.timestamp.asc())
+        .limit(300)
+        .all()
+    )
+    candles = [{"instrument_symbol": r.instrument_symbol, "timeframe": r.timeframe, "timestamp": r.timestamp,
+                "open": r.open, "high": r.high, "low": r.low, "close": r.close, "volume": r.volume} for r in rows]
+    technical = compute_indicators(candles)
+    plan = generate_basic_plan(symbol=sym, timeframe=timeframe, technical=technical)
+
+    risk = evaluate_trade_risk(
+        trading_mode=settings.trading_mode,
+        live_trading_enabled=settings.live_trading_enabled,
+        automation_enabled=settings.automation_enabled,
+        data_is_stale=True,  # historical/stored data only in current phase
+        account_equity=10000.0,
+        available_margin=10000.0,
+        risk_per_trade_pct=1.0,
+        entry_price=plan.entry_price,
+        stop_loss=plan.stop_loss,
+        take_profit=plan.take_profit,
+        direction=plan.direction,
+        spread=None,
+        max_spread=None,
+        max_open_positions=5,
+        open_positions_count=db.query(Position).filter(Position.status == "open", Position.mode == "paper").count(),
+        max_daily_loss_pct=5.0,
+        daily_loss_pct=0.0,
+        max_leverage=settings.paper_max_leverage,
+        emergency_stop=is_emergency_stop_active(db),
+    )
+
+    return {
+
+        "symbol": sym,
+        "timeframe": timeframe,
+        "plan": {
+            "direction": plan.direction,
+            "entry_price": plan.entry_price,
+            "stop_loss": plan.stop_loss,
+            "take_profit": plan.take_profit,
+            "reasons": plan.reasons,
+            "confidence_note": plan.confidence_note,
+        },
+        "risk": {
+            "approved": risk.approved,
+            "reasons": risk.reasons,
+            "max_position_size_units": risk.max_position_size,
+            "risk_amount": risk.risk_amount,
+        },
+        "technical": technical,
+        "disclaimer": "Baseline planning scaffold only. Not investment advice. No live execution. Risk engine blocks unsafe/stale/live-unverified trades.",
+    }
+
+
+@router.post("/paper/orders")
+def create_paper_order(payload: PaperOrderCreate, db: Session = Depends(get_db)):
+    ensure_seed_data(db)
+    sym = payload.symbol.upper().strip()
+    inst = db.query(Instrument).filter(Instrument.symbol == sym).first()
+    if not inst:
+        raise HTTPException(status_code=404, detail="Instrument not found")
+    if settings.trading_mode != "paper":
+        raise HTTPException(status_code=400, detail="Paper orders only allowed in paper mode")
+
+    # simple risk check using latest stored close as entry proxy
+    latest = db.query(MarketCandle).filter(MarketCandle.instrument_symbol == sym).order_by(MarketCandle.timestamp.desc()).first()
+    if not latest:
+        raise HTTPException(status_code=400, detail="No stored candle data for symbol")
+    entry = float(latest.close)
+    risk = evaluate_trade_risk(
+        trading_mode=settings.trading_mode,
+        live_trading_enabled=settings.live_trading_enabled,
+        automation_enabled=settings.automation_enabled,
+        data_is_stale=True,
+        account_equity=10000.0,
+        available_margin=10000.0,
+        risk_per_trade_pct=1.0,
+        entry_price=entry,
+        stop_loss=payload.stop_loss,
+        take_profit=payload.take_profit,
+        direction=payload.side,
+        spread=None,
+        max_spread=None,
+        max_open_positions=5,
+        open_positions_count=db.query(Position).filter(Position.status == "open", Position.mode == "paper").count(),
+        max_daily_loss_pct=5.0,
+        daily_loss_pct=0.0,
+        quantity=payload.quantity,
+        max_leverage=settings.paper_max_leverage,
+        emergency_stop=is_emergency_stop_active(db),
+    )
+    hard_blocks = [r for r in risk.reasons if r != "Paper mode only: using stored historical data (not live-validated)."]
+
+    if hard_blocks:
+        raise HTTPException(status_code=400, detail={"message": "Risk engine rejected order", "reasons": risk.reasons})
+
+    result = place_paper_market_order(
+        db, symbol=sym, timeframe=payload.timeframe, side=payload.side, quantity=payload.quantity,
+        stop_loss=payload.stop_loss, take_profit=payload.take_profit, idempotency_key=payload.idempotency_key,
+    )
+    return {"ok": True, "idempotent": result["idempotent"], "order": OrderOut.model_validate(result["order"]), "position": PositionOut.model_validate(result["position"]) if result["position"] else None}
+
+
+@router.get("/orders", response_model=list[OrderOut])
+def list_orders(db: Session = Depends(get_db)):
+    return db.query(Order).order_by(Order.created_at.desc()).limit(100).all()
+
+
+@router.get("/positions", response_model=list[PositionOut])
+def list_positions(status: str | None = Query(None), db: Session = Depends(get_db)):
+    q = db.query(Position)
+    if status:
+        q = q.filter(Position.status == status)
+    return q.order_by(Position.opened_at.desc()).limit(100).all()
+
+
+@router.post("/paper/positions/{position_id}/close")
+def close_position(position_id: int, db: Session = Depends(get_db)):
+    try:
+        result = close_paper_position(db, position_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"ok": True, "idempotent": result["idempotent"], "position": PositionOut.model_validate(result["position"]), "trade": TradeOut.model_validate(result["trade"]) if result["trade"] else None}
+
+
+@router.get("/trades", response_model=list[TradeOut])
+def list_trades(db: Session = Depends(get_db)):
+    return db.query(Trade).order_by(Trade.created_at.desc()).limit(100).all()

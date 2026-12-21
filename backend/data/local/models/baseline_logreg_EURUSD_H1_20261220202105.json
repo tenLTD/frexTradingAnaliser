@@ -1,0 +1,61 @@
+{
+  "name": "baseline_direction_logreg",
+  "version": "20261220202105",
+  "symbol": "EURUSD",
+  "timeframe": "H1",
+  "algorithm": "logistic_regression_gd_pure_python",
+  "features": [
+    "bias",
+    "close_vs_sma20",
+    "close_vs_sma50",
+    "close_vs_ema20",
+    "rsi_norm",
+    "macd_tanh",
+    "macd_hist_tanh",
+    "atr_pct"
+  ],
+  "weights": [
+    0.02986911087063419,
+    -0.001997496135233856,
+    -0.0019543842781861737,
+    -0.0018962704902848269,
+    -0.2416352226353505,
+    -0.046913609996377954,
+    -0.08099122313369679,
+    -2.9869742994536157e-05
+  ],
+  "metrics": {
+    "train": {
+      "samples": 69,
+      "accuracy": 0.5072,
+      "positive_rate": 0.4928,
+      "tp": 0,
+      "tn": 35,
+      "fp": 0,
+      "fn": 34,
+      "brier_score": 0.248799
+    },
+    "validation": {
+      "samples": 15,
+      "accuracy": 0.4667,
+      "positive_rate": 0.5333,
+      "tp": 0,
+      "tn": 7,
+      "fp": 0,
+      "fn": 8,
+      "brier_score": 0.249538
+    },
+    "test": {
+      "samples": 15,
+      "accuracy": 0.5333,
+      "positive_rate": 0.4667,
+      "tp": 0,
+      "tn": 8,
+      "fp": 0,
+      "fn": 7,
+      "brier_score": 0.248325
+    }
+  },
+  "trained_at": "2026-12-20T20:21:05.775910+00:00",
+  "disclaimer": "Baseline research model only. Not profitable by default. Not used for live trading."
+}
