@@ -23,6 +23,14 @@ class Settings(BaseSettings):
     paper_commission_bps: float = 0.5
     paper_max_leverage: float = 1.0
 
+    # Risk defaults (enforced independently of AI). Do not relax without explicit approval/testing.
+    risk_per_trade_pct: float = 2.0
+    target_risk_reward: float = 3.0
+    max_trades_per_day: int = 5
+    max_daily_loss_pct: float = 4.0
+    max_open_positions: int = 5
+    require_stop_loss_take_profit: bool = True
+
 
     cors_origins: str = "http://localhost:5173"
 

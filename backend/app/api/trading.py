@@ -40,19 +40,23 @@ def trading_plan(symbol: str = Query(..., min_length=3), timeframe: str = Query(
         data_is_stale=True,  # historical/stored data only in current phase
         account_equity=10000.0,
         available_margin=10000.0,
-        risk_per_trade_pct=1.0,
+        risk_per_trade_pct=settings.risk_per_trade_pct,
         entry_price=plan.entry_price,
         stop_loss=plan.stop_loss,
         take_profit=plan.take_profit,
         direction=plan.direction,
         spread=None,
         max_spread=None,
-        max_open_positions=5,
+        max_open_positions=settings.max_open_positions,
         open_positions_count=db.query(Position).filter(Position.status == "open", Position.mode == "paper").count(),
-        max_daily_loss_pct=5.0,
+        max_daily_loss_pct=settings.max_daily_loss_pct,
         daily_loss_pct=0.0,
         max_leverage=settings.paper_max_leverage,
         emergency_stop=is_emergency_stop_active(db),
+        max_trades_per_day=settings.max_trades_per_day,
+        trades_opened_today=db.query(Order).filter(Order.mode == "paper", Order.status == "filled").count(),  # TODO: scope to UTC day per account
+        require_stop_loss_take_profit=settings.require_stop_loss_take_profit,
+        target_risk_reward=settings.target_risk_reward,
     )
 
     return {
@@ -100,20 +104,24 @@ def create_paper_order(payload: PaperOrderCreate, db: Session = Depends(get_db))
         data_is_stale=True,
         account_equity=10000.0,
         available_margin=10000.0,
-        risk_per_trade_pct=1.0,
+        risk_per_trade_pct=settings.risk_per_trade_pct,
         entry_price=entry,
         stop_loss=payload.stop_loss,
         take_profit=payload.take_profit,
         direction=payload.side,
         spread=None,
         max_spread=None,
-        max_open_positions=5,
+        max_open_positions=settings.max_open_positions,
         open_positions_count=db.query(Position).filter(Position.status == "open", Position.mode == "paper").count(),
-        max_daily_loss_pct=5.0,
+        max_daily_loss_pct=settings.max_daily_loss_pct,
         daily_loss_pct=0.0,
         quantity=payload.quantity,
         max_leverage=settings.paper_max_leverage,
         emergency_stop=is_emergency_stop_active(db),
+        max_trades_per_day=settings.max_trades_per_day,
+        trades_opened_today=db.query(Order).filter(Order.mode == "paper", Order.status == "filled").count(),  # TODO: scope to UTC day per account
+        require_stop_loss_take_profit=settings.require_stop_loss_take_profit,
+        target_risk_reward=settings.target_risk_reward,
     )
     hard_blocks = [r for r in risk.reasons if r != "Paper mode only: using stored historical data (not live-validated)."]
 

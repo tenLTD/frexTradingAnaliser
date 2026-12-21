@@ -19,8 +19,8 @@ def generate_basic_plan(
     symbol: str,
     timeframe: str,
     technical: dict,
-    stop_atr_multiple: float = 1.5,
-    target_atr_multiple: float = 2.0,
+    stop_atr_multiple: float = 1.0,
+    target_atr_multiple: float = 3.0,
 ) -> TradePlan:
 
     # Phase 5 baseline: descriptive-to-plan scaffold. No autonomous edge claimed.

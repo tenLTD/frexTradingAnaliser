@@ -41,7 +41,7 @@ def test_paper_order_lifecycle_and_idempotency():
     client = make_client()
     seed_candles(client)
 
-    payload = {"symbol":"EURUSD","timeframe":"H1","side":"BUY","quantity":1000,"stop_loss":1.0,"take_profit":1.3,"idempotency_key":"k1"}
+    payload = {"symbol":"EURUSD","timeframe":"H1","side":"BUY","quantity":1000,"stop_loss":1.1000,"take_profit":1.1248,"idempotency_key":"k1"}
     r = client.post('/api/trading/paper/orders', json=payload)
     assert r.status_code == 200
     body = r.json()

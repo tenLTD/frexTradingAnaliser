@@ -165,6 +165,11 @@ def _simulate(
     cost_model: PaperCostModel,
     stop_atr_multiple: float,
     target_atr_multiple: float,
+    max_trades_per_day: int = 5,
+    max_daily_loss_pct: float = 4.0,
+    max_open_positions: int = 1,
+    target_risk_reward: float | None = 3.0,
+    require_stop_loss_take_profit: bool = True,
 ) -> dict[str, Any]:
     if start_index < 29:
         raise ValueError("Simulation requires at least 30 warmup candles")
@@ -205,9 +210,15 @@ def _simulate(
                 direction=plan.direction,
                 spread=estimated_spread,
                 max_spread=None,
-                max_open_positions=1,
+                max_open_positions=max_open_positions,
                 open_positions_count=0,
+                max_daily_loss_pct=max_daily_loss_pct,
+                daily_loss_pct=0.0,
                 max_leverage=settings.paper_max_leverage,
+                max_trades_per_day=max_trades_per_day,
+                trades_opened_today=len(trades),
+                require_stop_loss_take_profit=require_stop_loss_take_profit,
+                target_risk_reward=target_risk_reward,
             )
             if not risk.approved or not risk.max_position_size:
                 risk_rejected += 1
@@ -304,6 +315,11 @@ def run_backtest(
     limit: int = 300,
     initial_equity: float = 10000.0,
     risk_per_trade_pct: float = 1.0,
+    max_trades_per_day: int = 5,
+    max_daily_loss_pct: float = 4.0,
+    max_open_positions: int = 1,
+    target_risk_reward: float | None = 3.0,
+    require_stop_loss_take_profit: bool = True,
 ) -> dict[str, Any]:
     _validate_common(limit, initial_equity, risk_per_trade_pct)
     candles = _load_candles(db, symbol, timeframe, limit)
@@ -322,6 +338,11 @@ def run_backtest(
         cost_model=cost_model,
         stop_atr_multiple=1.5,
         target_atr_multiple=2.0,
+        max_trades_per_day=max_trades_per_day,
+        max_daily_loss_pct=max_daily_loss_pct,
+        max_open_positions=max_open_positions,
+        target_risk_reward=target_risk_reward,
+        require_stop_loss_take_profit=require_stop_loss_take_profit,
     )
     summary = _summarize(
         trades=sim["trades"],
@@ -352,6 +373,11 @@ def run_walk_forward(
     train_window: int = 120,
     test_window: int = 60,
     max_folds: int = 5,
+    max_trades_per_day: int = 5,
+    max_daily_loss_pct: float = 4.0,
+    max_open_positions: int = 1,
+    target_risk_reward: float | None = 3.0,
+    require_stop_loss_take_profit: bool = True,
 ) -> dict[str, Any]:
     _validate_common(limit, initial_equity, risk_per_trade_pct)
     if train_window < 30:
@@ -404,6 +430,11 @@ def run_walk_forward(
                 cost_model=cost_model,
                 stop_atr_multiple=stop_multiple,
                 target_atr_multiple=target_multiple,
+                max_trades_per_day=max_trades_per_day,
+                max_daily_loss_pct=max_daily_loss_pct,
+                max_open_positions=max_open_positions,
+                target_risk_reward=target_risk_reward,
+                require_stop_loss_take_profit=require_stop_loss_take_profit,
             )
             train_metrics = _summarize(
                 trades=train_sim["trades"],
@@ -436,6 +467,11 @@ def run_walk_forward(
             cost_model=cost_model,
             stop_atr_multiple=best["stop_atr_multiple"],
             target_atr_multiple=best["target_atr_multiple"],
+            max_trades_per_day=max_trades_per_day,
+            max_daily_loss_pct=max_daily_loss_pct,
+            max_open_positions=max_open_positions,
+            target_risk_reward=target_risk_reward,
+            require_stop_loss_take_profit=require_stop_loss_take_profit,
         )
         test_metrics = _summarize(
             trades=test_sim["trades"],
