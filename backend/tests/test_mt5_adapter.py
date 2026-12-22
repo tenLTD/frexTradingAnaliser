@@ -39,3 +39,10 @@ def test_mt5_execution_blocked_until_demo_allowed():
     assert MT5Adapter(cfg).place_order({})['ok'] is False
     cfg.trading_mode = 'live'
     assert MT5Adapter(cfg).place_order({})['ok'] is False
+
+
+def test_mt5_import_without_connection_is_safe():
+    client = make_client()
+    r = client.post('/api/mt5/import?symbol=EURUSD&timeframe=H1&count=5')
+    assert r.status_code == 200
+    assert r.json()['ok'] is False
