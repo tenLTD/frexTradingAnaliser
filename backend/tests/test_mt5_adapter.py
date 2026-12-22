@@ -227,7 +227,7 @@ def test_validation_gates_block_on_unsafe_state():
                                    require_stops=True, candle_count=500, ai_model_validated=False)
     assert result['ready_for_live'] is False
     assert 'execution_locked' in result['blocked_reasons']
-    assert 'ai_model_validated' not in result['blocked_reasons']
+    assert 'ai_model_validated' in result['blocked_reasons']
 
 
 def test_validation_endpoint_returns_gates():

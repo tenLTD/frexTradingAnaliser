@@ -81,7 +81,7 @@ def demo_validation_gates(
             "label": "AI model validated out-of-sample",
             "passed": bool(ai_model_validated),
             "detail": "Not trained/validated yet" if not ai_model_validated else "Validated",
-            "blocking": False,
+            "blocking": True,
         },
     ]
     blocking = [g for g in gates if g["blocking"]]
