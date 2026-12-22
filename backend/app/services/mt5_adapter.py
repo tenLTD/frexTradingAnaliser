@@ -179,6 +179,32 @@ class MT5Adapter:
         ]
         return {"ok": True, "symbol": symbol, "timeframe": timeframe.upper(), "candles": candles}
 
+    @staticmethod
+    def _filling_modes(mt5) -> list[int]:
+        return [
+            value
+            for name in ("ORDER_FILLING_IOC", "ORDER_FILLING_FOK", "ORDER_FILLING_RETURN")
+            if (value := getattr(mt5, name, None)) is not None
+        ]
+
+    @classmethod
+    def _check_with_filling(cls, mt5, request: dict[str, Any], action: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        last_error: dict[str, Any] | None = None
+        for mode in cls._filling_modes(mt5):
+            request["type_filling"] = mode
+            check = mt5.order_check(request)
+            if check is not None and getattr(check, "retcode", 0) == 0:
+                return request, None
+            last_error = {
+                "ok": False,
+                "error": f"MT5 {action} check failed",
+                "retcode": getattr(check, "retcode", None),
+                "comment": getattr(check, "comment", None),
+            }
+        if not cls._filling_modes(mt5):
+            return request, {"ok": False, "error": "MT5 filling mode constants unavailable"}
+        return None, last_error
+
     def _demo_execution_guard(self) -> dict[str, Any] | None:
         if self.config.trading_mode == "live":
             return {"ok": False, "error": "Live mode is disabled in this phase"}
@@ -292,12 +318,11 @@ class MT5Adapter:
             "magic": 20261222,
             "comment": "frex-demo",
             "type_time": mt5.ORDER_TIME_GTC,
-            "type_filling": mt5.ORDER_FILLING_IOC,
         }
         try:
-            check = mt5.order_check(request)
-            if check is None or getattr(check, "retcode", 0) != 0:
-                return {"ok": False, "error": "MT5 order check failed", "retcode": getattr(check, "retcode", None), "comment": getattr(check, "comment", None)}
+            request, check_error = self._check_with_filling(mt5, request, "order")
+            if check_error:
+                return check_error
             result = mt5.order_send(request)
             if result is None or getattr(result, "retcode", None) != getattr(mt5, "TRADE_RETCODE_DONE", 10009):
                 return {"ok": False, "error": "MT5 order rejected", "retcode": getattr(result, "retcode", None), "comment": getattr(result, "comment", None)}
@@ -346,12 +371,11 @@ class MT5Adapter:
             "magic": 20261222,
             "comment": "frex-demo-close",
             "type_time": mt5.ORDER_TIME_GTC,
-            "type_filling": mt5.ORDER_FILLING_IOC,
         }
         try:
-            check = mt5.order_check(request)
-            if check is None or getattr(check, "retcode", 0) != 0:
-                return {"ok": False, "error": "MT5 close check failed", "retcode": getattr(check, "retcode", None), "comment": getattr(check, "comment", None)}
+            request, check_error = self._check_with_filling(mt5, request, "close")
+            if check_error:
+                return check_error
             result = mt5.order_send(request)
             if result is None or getattr(result, "retcode", None) != getattr(mt5, "TRADE_RETCODE_DONE", 10009):
                 return {"ok": False, "error": "MT5 close rejected", "retcode": getattr(result, "retcode", None), "comment": getattr(result, "comment", None)}

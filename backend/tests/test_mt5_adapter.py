@@ -86,6 +86,8 @@ class FakeMT5:
     ORDER_TYPE_SELL = 1
     ORDER_TIME_GTC = 0
     ORDER_FILLING_IOC = 4
+    ORDER_FILLING_FOK = 2
+    ORDER_FILLING_RETURN = 1
     TRADE_RETCODE_DONE = 10009
     POSITION_TYPE_BUY = 0
 
@@ -151,3 +153,21 @@ def test_demo_order_allowed_with_valid_risk(monkeypatch):
     result = MT5Adapter(cfg).place_demo_order('EURUSD', 'BUY', 0.01, 1.06900, 1.07310)
     assert result['ok'] is True
     assert result['order'] == 9001
+
+
+def test_demo_order_falls_back_when_ioc_unsupported(monkeypatch):
+    class FokOnlyMT5(FakeMT5):
+        def order_check(self, request):
+            check = FakeResult()
+            if request['type_filling'] == self.ORDER_FILLING_IOC:
+                check.retcode = 10030
+                check.comment = 'Unsupported filling mode'
+            return check
+
+    monkeypatch.setattr(mt5_adapter_module, '_mt5_module', lambda: FokOnlyMT5())
+    cfg = DemoConfig()
+    cfg.trading_mode = 'demo'
+    cfg.mt5_allow_execution = True
+    cfg.mt5_enabled = True
+    result = MT5Adapter(cfg).place_demo_order('EURUSD', 'BUY', 0.01, 1.06900, 1.07310)
+    assert result['ok'] is True
