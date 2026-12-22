@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 from typing import Any
 from app.core.config import settings
+from app.services.risk_engine import evaluate_trade_risk
 
 
 def is_mt5_installed() -> bool:
@@ -33,7 +34,7 @@ class MT5Adapter:
         if self._initialized or not self.config.mt5_enabled or self.config.trading_mode == "live":
             return None
         result = self.connect()
-        return None if result.get("ok") else result
+        return None if result.get("ok") is True else result
 
     def _credentials(self) -> dict[str, Any]:
         kwargs: dict[str, Any] = {}
@@ -63,7 +64,7 @@ class MT5Adapter:
         if not ok:
             return {"ok": False, "error": f"MT5 initialize rejected: {mt5.last_error()}"}
         self._initialized = True
-        return self.status()
+        return {"ok": True, **self.status()}
 
     def disconnect(self) -> dict[str, Any]:
         mt5 = _mt5_module()
@@ -103,6 +104,7 @@ class MT5Adapter:
                 "balance": float(info.balance),
                 "equity": float(info.equity),
                 "margin": float(info.margin),
+                "margin_free": float(info.margin_free),
                 "leverage": int(info.leverage),
             }
         except Exception as exc:
@@ -177,12 +179,194 @@ class MT5Adapter:
         ]
         return {"ok": True, "symbol": symbol, "timeframe": timeframe.upper(), "candles": candles}
 
-    def place_order(self, request: dict[str, Any]) -> dict[str, Any]:
+    def _demo_execution_guard(self) -> dict[str, Any] | None:
         if self.config.trading_mode == "live":
             return {"ok": False, "error": "Live mode is disabled in this phase"}
-        if not self.config.mt5_allow_execution or self.config.trading_mode != "demo":
-            return {"ok": False, "error": "Demo mode and MT5_ALLOW_EXECUTION=true are required"}
-        return {"ok": False, "error": "MT5 order execution is not implemented yet"}
+        if self.config.trading_mode != "demo" or self.config.live_trading_enabled or not self.config.mt5_allow_execution:
+            return {"ok": False, "error": "Demo execution disabled: requires TRADING_MODE=demo, LIVE_TRADING_ENABLED=false and MT5_ALLOW_EXECUTION=true"}
+        conn_error = self._ensure_connected()
+        if conn_error:
+            return {"ok": False, **conn_error}
+        status = self.status()
+        if not status.get("connected") or status.get("account") is None:
+            return {"ok": False, "error": "MT5 account not connected"}
+        if "demo" not in str(status["account"]["server"]).lower():
+            return {"ok": False, "error": "MT5 account server is not a demo server"}
+        return None
+
+    def _evaluate_demo_risk(
+        self,
+        *,
+        side: str,
+        volume: float,
+        entry: float,
+        stop_loss: float,
+        take_profit: float,
+        account: dict[str, Any],
+        open_positions_count: int,
+        trades_today: int,
+        emergency_stop: bool,
+    ) -> tuple[list[str], Any]:
+        decision = evaluate_trade_risk(
+            trading_mode="demo",
+            live_trading_enabled=self.config.live_trading_enabled,
+            automation_enabled=self.config.automation_enabled,
+            data_is_stale=False,
+            account_equity=account["equity"],
+            available_margin=max(account.get("margin_free", 0.0), 0.0),
+            risk_per_trade_pct=self.config.risk_per_trade_pct,
+            entry_price=entry,
+            stop_loss=stop_loss,
+            take_profit=take_profit,
+            direction=side,
+            max_open_positions=self.config.max_open_positions,
+            open_positions_count=open_positions_count,
+            max_daily_loss_pct=self.config.max_daily_loss_pct,
+            daily_loss_pct=0.0,
+            quantity=volume,
+            max_leverage=1.0,
+            emergency_stop=emergency_stop,
+            max_trades_per_day=self.config.max_trades_per_day,
+            trades_opened_today=trades_today,
+            require_stop_loss_take_profit=self.config.require_stop_loss_take_profit,
+            target_risk_reward=self.config.target_risk_reward,
+        )
+        phase_block = {
+            "Live execution path is not enabled in this phase.",
+            "Paper mode only: using stored historical data (not live-validated).",
+            "Market data is stale or not a live-validated feed.",
+        }
+        return [r for r in decision.reasons if r not in phase_block], decision
+
+    def place_demo_order(
+        self,
+        symbol: str,
+        side: str,
+        volume: float,
+        stop_loss: float,
+        take_profit: float,
+        *,
+        trades_today: int = 0,
+        emergency_stop: bool = False,
+    ) -> dict[str, Any]:
+        blocked = self._demo_execution_guard()
+        if blocked:
+            return blocked
+        if emergency_stop:
+            return {"ok": False, "error": "Emergency stop is active"}
+        mt5 = _mt5_module()
+        if mt5 is None:
+            return {"ok": False, "error": "MetaTrader5 package unavailable"}
+        sym = symbol.upper().strip()
+        side = side.upper().strip()
+        if side not in {"BUY", "SELL"}:
+            return {"ok": False, "error": "Invalid side"}
+        tick = mt5.symbol_info_tick(sym)
+        if tick is None:
+            return {"ok": False, "error": "No tick data for symbol"}
+        entry = float(tick.ask if side == "BUY" else tick.bid)
+        account = self.status()["account"]
+        positions = mt5.positions_get() or []
+        hard_reasons, decision = self._evaluate_demo_risk(
+            side=side,
+            volume=volume,
+            entry=entry,
+            stop_loss=stop_loss,
+            take_profit=take_profit,
+            account=account,
+            open_positions_count=len(positions),
+            trades_today=trades_today,
+            emergency_stop=emergency_stop,
+        )
+        if hard_reasons:
+            return {"ok": False, "error": "Risk engine rejected order", "reasons": hard_reasons}
+        request = {
+            "action": mt5.TRADE_ACTION_DEAL,
+            "symbol": sym,
+            "volume": float(volume),
+            "type": mt5.ORDER_TYPE_BUY if side == "BUY" else mt5.ORDER_TYPE_SELL,
+            "price": entry,
+            "sl": float(stop_loss),
+            "tp": float(take_profit),
+            "deviation": 20,
+            "magic": 20261222,
+            "comment": "frex-demo",
+            "type_time": mt5.ORDER_TIME_GTC,
+            "type_filling": mt5.ORDER_FILLING_IOC,
+        }
+        try:
+            check = mt5.order_check(request)
+            if check is None or getattr(check, "retcode", 0) != 0:
+                return {"ok": False, "error": "MT5 order check failed", "retcode": getattr(check, "retcode", None), "comment": getattr(check, "comment", None)}
+            result = mt5.order_send(request)
+            if result is None or getattr(result, "retcode", None) != getattr(mt5, "TRADE_RETCODE_DONE", 10009):
+                return {"ok": False, "error": "MT5 order rejected", "retcode": getattr(result, "retcode", None), "comment": getattr(result, "comment", None)}
+        except Exception as exc:
+            return {"ok": False, "error": f"MT5 order failed: {exc.__class__.__name__}"}
+        return {
+            "ok": True,
+            "symbol": sym,
+            "side": side,
+            "volume": float(volume),
+            "entry_price": entry,
+            "stop_loss": float(stop_loss),
+            "take_profit": float(take_profit),
+            "order": getattr(result, "order", None),
+            "deal": getattr(result, "deal", None),
+            "max_position_size": decision.max_position_size,
+        }
+
+    def close_demo_position(self, ticket: int) -> dict[str, Any]:
+        blocked = self._demo_execution_guard()
+        if blocked:
+            return blocked
+        mt5 = _mt5_module()
+        if mt5 is None:
+            return {"ok": False, "error": "MetaTrader5 package unavailable"}
+        try:
+            positions = mt5.positions_get(ticket=ticket) or []
+        except Exception as exc:
+            return {"ok": False, "error": f"MT5 position lookup failed: {exc.__class__.__name__}"}
+        if not positions:
+            return {"ok": False, "error": "Position not found"}
+        pos = positions[0]
+        tick = mt5.symbol_info_tick(pos.symbol)
+        if tick is None:
+            return {"ok": False, "error": "No tick data for symbol"}
+        closing_side = "SELL" if pos.type == mt5.POSITION_TYPE_BUY else "BUY"
+        price = float(tick.bid if closing_side == "SELL" else tick.ask)
+        request = {
+            "action": mt5.TRADE_ACTION_DEAL,
+            "symbol": pos.symbol,
+            "volume": float(pos.volume),
+            "type": mt5.ORDER_TYPE_SELL if closing_side == "SELL" else mt5.ORDER_TYPE_BUY,
+            "position": int(ticket),
+            "price": price,
+            "deviation": 20,
+            "magic": 20261222,
+            "comment": "frex-demo-close",
+            "type_time": mt5.ORDER_TIME_GTC,
+            "type_filling": mt5.ORDER_FILLING_IOC,
+        }
+        try:
+            check = mt5.order_check(request)
+            if check is None or getattr(check, "retcode", 0) != 0:
+                return {"ok": False, "error": "MT5 close check failed", "retcode": getattr(check, "retcode", None), "comment": getattr(check, "comment", None)}
+            result = mt5.order_send(request)
+            if result is None or getattr(result, "retcode", None) != getattr(mt5, "TRADE_RETCODE_DONE", 10009):
+                return {"ok": False, "error": "MT5 close rejected", "retcode": getattr(result, "retcode", None), "comment": getattr(result, "comment", None)}
+        except Exception as exc:
+            return {"ok": False, "error": f"MT5 close failed: {exc.__class__.__name__}"}
+        return {"ok": True, "ticket": int(ticket), "deal": getattr(result, "deal", None), "price": price}
+
+    def place_order(self, request: dict[str, Any]) -> dict[str, Any]:
+        return self.place_demo_order(
+            request.get("symbol", ""),
+            request.get("side", ""),
+            float(request.get("volume", 0) or 0),
+            float(request.get("stop_loss", 0) or 0),
+            float(request.get("take_profit", 0) or 0),
+        )
 
 
 mt5_adapter = MT5Adapter()
