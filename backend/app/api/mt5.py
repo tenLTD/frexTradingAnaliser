@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.database.session import get_db
-from app.database.models import Instrument, Order
+from app.database.models import Instrument, MarketCandle, Order
 from app.schemas.mt5 import MT5DemoOrderCreate
 from app.schemas.trading import OrderOut
 from app.services.audit import log_event
@@ -14,6 +14,7 @@ from app.services.candle_import import import_candles_csv
 from app.services.system_state import is_emergency_stop_active
 from app.services.mt5_adapter import mt5_adapter
 from app.services.mt5_reconcile import monitor_mt5, reconcile_mt5_positions
+from app.services.mt5_validation import demo_validation_gates
 
 router = APIRouter(prefix="/mt5", tags=["mt5"])
 
@@ -159,4 +160,43 @@ def monitor(db: Session = Depends(get_db)):
         max_open_positions=settings.max_open_positions,
         require_stops=settings.require_stop_loss_take_profit,
         emergency_stop=is_emergency_stop_active(db),
+    )
+
+
+@router.get("/validation")
+def validation(db: Session = Depends(get_db)):
+    status = mt5_adapter.status()
+    positions = (
+        mt5_adapter.get_positions()
+        if status.get("connected")
+        else {"ok": False, "error": "MT5 not connected", "positions": []}
+    )
+    reconciliation = (
+        reconcile_mt5_positions(db, positions.get("positions", []))
+        if positions.get("ok")
+        else {"ok": False, "consistent": False, "untracked_in_db": [], "missing_in_mt5": []}
+    )
+    monitor_result = monitor_mt5(
+        db,
+        status,
+        positions,
+        reconciliation,
+        max_daily_loss_pct=settings.max_daily_loss_pct,
+        max_open_positions=settings.max_open_positions,
+        require_stops=settings.require_stop_loss_take_profit,
+        emergency_stop=is_emergency_stop_active(db),
+    )
+    candle_count = db.query(MarketCandle).filter(MarketCandle.source == "mt5_demo").count()
+    return demo_validation_gates(
+        status,
+        reconciliation,
+        monitor_result,
+        live_trading_enabled=settings.live_trading_enabled,
+        automation_enabled=settings.automation_enabled,
+        max_daily_loss_pct=settings.max_daily_loss_pct,
+        target_risk_reward=settings.target_risk_reward,
+        max_open_positions=settings.max_open_positions,
+        require_stops=settings.require_stop_loss_take_profit,
+        candle_count=candle_count,
+        ai_model_validated=False,
     )

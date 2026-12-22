@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import { getMt5Reconcile, getMt5Status, postMt5Monitor, type MT5Monitor, type MT5Reconciliation, type MT5Status } from '../services/api'
+import { getMt5Reconcile, getMt5Status, getMt5Validation, postMt5Monitor, type MT5Monitor, type MT5Reconciliation, type MT5Status, type MT5Validation } from '../services/api'
 
 const fmt = (v?: number | null) => (v === undefined || v === null ? '—' : v.toFixed(2))
 
@@ -7,6 +7,7 @@ export default function MT5Panel() {
   const [status, setStatus] = useState<MT5Status | null>(null)
   const [reconcile, setReconcile] = useState<MT5Reconciliation | null>(null)
   const [monitor, setMonitor] = useState<MT5Monitor | null>(null)
+  const [validation, setValidation] = useState<MT5Validation | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
 
@@ -14,10 +15,11 @@ export default function MT5Panel() {
     setLoading(true)
     setError(null)
     try {
-      const [s, r, m] = await Promise.all([getMt5Status(), getMt5Reconcile(), postMt5Monitor()])
+      const [s, r, m, v] = await Promise.all([getMt5Status(), getMt5Reconcile(), postMt5Monitor(), getMt5Validation()])
       setStatus(s)
       setReconcile(r)
       setMonitor(m)
+      setValidation(v)
     } catch (e: any) {
       setError(e.message || 'MT5 request failed')
     } finally {
@@ -57,6 +59,20 @@ export default function MT5Panel() {
         <div className="flex justify-between gap-2 border-b border-line pb-1.5"><dt className="text-muted">MT5 open</dt><dd className="font-medium">{reconcile?.mt5_open_count ?? '—'}</dd></div>
         <div className="flex justify-between gap-2 border-b border-line pb-1.5"><dt className="text-muted">Alerts</dt><dd className="font-medium">{alerts.length}</dd></div>
       </dl>
+
+      <div className="mt-3 border-t border-line pt-3">
+        <div className="flex items-center justify-between text-xs">
+          <span className="font-semibold">Demo Validation</span>
+          <span className={validation?.ready_for_live ? 'font-medium text-good' : 'font-medium text-warn'}>
+            {validation ? `${validation.passed_count}/${validation.total_count} gates` : '—'}
+          </span>
+        </div>
+        {validation && validation.blocked_reasons.length > 0 && (
+          <ul className="mt-2 space-y-1 text-xs text-warn">
+            {validation.blocked_reasons.map((k) => <li key={k}>• {k}</li>)}
+          </ul>
+        )}
+      </div>
 
       {alerts.length > 0 && (
         <ul className="mt-3 space-y-1 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-warn">

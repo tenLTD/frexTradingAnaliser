@@ -289,11 +289,27 @@ export async function getMt5Reconcile() {
   return body as MT5Reconciliation
 }
 
+export type MT5Validation = {
+  ok: boolean
+  ready_for_live: boolean
+  passed_count: number
+  total_count: number
+  blocked_reasons: string[]
+  gates: { key: string; label: string; passed: boolean; detail: string; blocking: boolean }[]
+}
+
 export async function postMt5Monitor() {
   const res = await fetch(`${API_BASE}/api/mt5/monitor`, { method: 'POST' })
   const body = await res.json().catch(() => ({}))
   if (!res.ok) throw new Error(body?.detail?.message || body?.detail || 'MT5 monitor failed')
   return body as MT5Monitor
+}
+
+export async function getMt5Validation() {
+  const res = await fetch(`${API_BASE}/api/mt5/validation`)
+  const body = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(body?.detail?.message || body?.detail || 'MT5 validation failed')
+  return body as MT5Validation
 }
 
 

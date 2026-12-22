@@ -3,6 +3,7 @@ from app.main import app as fastapi_app
 from app.services import mt5_adapter as mt5_adapter_module
 from app.services.mt5_adapter import MT5Adapter
 from app.services.mt5_reconcile import monitor_mt5, reconcile_mt5_positions
+from app.services.mt5_validation import demo_validation_gates
 from app.database.session import Base
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -213,3 +214,28 @@ def test_monitor_endpoint_when_mt5_unavailable():
     assert body['ok'] is True
     assert body['should_stop'] is True
     assert any('MT5 not connected' in a for a in body['alerts'])
+
+
+def test_validation_gates_block_on_unsafe_state():
+    status = {'connected': True, 'mode': 'demo', 'execution_allowed': True,
+              'account': {'server': 'MetaQuotes-Demo'}}
+    recon = {'consistent': True, 'untracked_in_db': [], 'missing_in_mt5': []}
+    mon = {'should_stop': False, 'alerts': []}
+    result = demo_validation_gates(status, recon, mon, live_trading_enabled=False,
+                                   automation_enabled=False, max_daily_loss_pct=4.0,
+                                   target_risk_reward=3.0, max_open_positions=5,
+                                   require_stops=True, candle_count=500, ai_model_validated=False)
+    assert result['ready_for_live'] is False
+    assert 'execution_locked' in result['blocked_reasons']
+    assert 'ai_model_validated' not in result['blocked_reasons']
+
+
+def test_validation_endpoint_returns_gates():
+    from fastapi.testclient import TestClient
+    from app.main import app
+    r = TestClient(app).get('/api/mt5/validation')
+    assert r.status_code == 200
+    body = r.json()
+    assert body['ok'] is True
+    assert isinstance(body['gates'], list)
+    assert body['ready_for_live'] is False
