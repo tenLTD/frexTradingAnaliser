@@ -2,6 +2,11 @@ from fastapi.testclient import TestClient
 from app.main import app as fastapi_app
 from app.services import mt5_adapter as mt5_adapter_module
 from app.services.mt5_adapter import MT5Adapter
+from app.services.mt5_reconcile import monitor_mt5, reconcile_mt5_positions
+from app.database.session import Base
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from app.database import models
 
 
 def make_client():
@@ -171,3 +176,40 @@ def test_demo_order_falls_back_when_ioc_unsupported(monkeypatch):
     cfg.mt5_enabled = True
     result = MT5Adapter(cfg).place_demo_order('EURUSD', 'BUY', 0.01, 1.06900, 1.07310)
     assert result['ok'] is True
+
+
+def test_reconcile_detects_untracked_and_missing():
+    engine = create_engine('sqlite:///:memory:')
+    Base.metadata.create_all(engine)
+    db = sessionmaker(bind=engine)()
+    db.add(models.Order(symbol='EURUSD', timeframe='tick', side='BUY', quantity=0.01,
+                        status='filled', mode='demo', broker='mt5_demo', reason='mt5_demo ticket=111 deal=1', is_simulated=False))
+    db.add(models.AuditLog(component='mt5', action='demo_position_closed', message='closed', details_json='{"ticket": 222}'))
+    db.commit()
+    result = reconcile_mt5_positions(db, [{'ticket': 333}])
+    assert result['consistent'] is False
+    assert result['untracked_in_db'] == ['333']
+    assert result['missing_in_mt5'] == ['111']
+    db.close()
+
+
+def test_monitor_flags_missing_stops_and_loss():
+    status = {'connected': True, 'account': {'equity': 1000.0}}
+    positions = {'ok': True, 'positions': [{'ticket': 9, 'sl': 0, 'tp': 0, 'profit': -60.0}]}
+    recon = {'consistent': True}
+    result = monitor_mt5(None, status, positions, recon, max_daily_loss_pct=4.0,
+                         max_open_positions=5, require_stops=True, emergency_stop=False)
+    assert result['should_stop'] is True
+    assert any('without SL/TP' in a for a in result['alerts'])
+    assert any('Floating loss' in a for a in result['alerts'])
+
+
+def test_monitor_endpoint_when_mt5_unavailable():
+    from fastapi.testclient import TestClient
+    from app.main import app
+    response = TestClient(app).post('/api/mt5/monitor')
+    assert response.status_code == 200
+    body = response.json()
+    assert body['ok'] is True
+    assert body['should_stop'] is True
+    assert any('MT5 not connected' in a for a in body['alerts'])

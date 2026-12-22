@@ -3,6 +3,7 @@ import io
 from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
+from app.core.config import settings
 from app.database.session import get_db
 from app.database.models import Instrument, Order
 from app.schemas.mt5 import MT5DemoOrderCreate
@@ -12,6 +13,7 @@ from app.services.data_sources import ensure_seed_data
 from app.services.candle_import import import_candles_csv
 from app.services.system_state import is_emergency_stop_active
 from app.services.mt5_adapter import mt5_adapter
+from app.services.mt5_reconcile import monitor_mt5, reconcile_mt5_positions
 
 router = APIRouter(prefix="/mt5", tags=["mt5"])
 
@@ -122,3 +124,39 @@ def close_demo_position(ticket: int, db: Session = Depends(get_db)):
     if result.get("ok"):
         log_event(db, component="mt5", action="demo_position_closed", message="MT5 demo position closed", details={"ticket": ticket})
     return result
+
+
+@router.get("/reconcile")
+def reconcile(db: Session = Depends(get_db)):
+    status = mt5_adapter.status()
+    if not status.get("connected"):
+        return {"ok": False, "error": status.get("error") or "MT5 not connected", "consistent": False}
+    positions = mt5_adapter.get_positions()
+    if not positions.get("ok"):
+        return positions
+    return reconcile_mt5_positions(db, positions["positions"])
+
+
+@router.post("/monitor")
+def monitor(db: Session = Depends(get_db)):
+    status = mt5_adapter.status()
+    positions = (
+        mt5_adapter.get_positions()
+        if status.get("connected")
+        else {"ok": False, "error": "MT5 not connected", "positions": []}
+    )
+    reconciliation = (
+        reconcile_mt5_positions(db, positions.get("positions", []))
+        if positions.get("ok")
+        else {"ok": False, "consistent": False, "untracked_in_db": [], "missing_in_mt5": []}
+    )
+    return monitor_mt5(
+        db,
+        status,
+        positions,
+        reconciliation,
+        max_daily_loss_pct=settings.max_daily_loss_pct,
+        max_open_positions=settings.max_open_positions,
+        require_stops=settings.require_stop_loss_take_profit,
+        emergency_stop=is_emergency_stop_active(db),
+    )
