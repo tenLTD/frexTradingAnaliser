@@ -1,5 +1,7 @@
 ﻿import { useEffect, useState } from 'react'
 import StatusCard from '../../components/StatusCard'
+import MT5Panel from '../../components/MT5Panel'
+
 import { getHealth, getTradingSummary, type Health, type TradingSummary } from '../../services/api'
 
 export default function Overview() {
@@ -58,6 +60,9 @@ export default function Overview() {
           <p className="mt-3 text-xs text-muted">{summary?.note || 'Activity will appear here when executions are recorded.'}</p>
         </div>
       </div>
+
+      <MT5Panel />
+
     </div>
   )
 }

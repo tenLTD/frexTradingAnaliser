@@ -237,4 +237,63 @@ export async function runWalkForward(payload: {
   return body as WalkForwardResult
 }
 
+export type MT5Status = {
+  available: boolean
+  initialized: boolean
+  connected: boolean
+  mode: string
+  mt5_enabled: boolean
+  execution_allowed: boolean
+  account?: {
+    login: number
+    server: string
+    currency: string
+    balance: number
+    equity: number
+    margin: number
+    margin_free: number
+    leverage: number
+  } | null
+  error?: string | null
+}
+
+export type MT5Reconciliation = {
+  ok: boolean
+  consistent: boolean
+  mt5_open_count?: number
+  db_order_count?: number
+  untracked_in_db?: string[]
+  missing_in_mt5?: string[]
+  error?: string | null
+}
+
+export type MT5Monitor = {
+  ok: boolean
+  alerts: string[]
+  should_stop: boolean
+  reconciliation: MT5Reconciliation
+  positions_checked: number
+}
+
+export async function getMt5Status() {
+  const res = await fetch(`${API_BASE}/api/mt5/status`)
+  const body = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(body?.detail?.message || body?.detail || 'MT5 status failed')
+  return body as MT5Status
+}
+
+export async function getMt5Reconcile() {
+  const res = await fetch(`${API_BASE}/api/mt5/reconcile`)
+  const body = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(body?.detail?.message || body?.detail || 'MT5 reconciliation failed')
+  return body as MT5Reconciliation
+}
+
+export async function postMt5Monitor() {
+  const res = await fetch(`${API_BASE}/api/mt5/monitor`, { method: 'POST' })
+  const body = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(body?.detail?.message || body?.detail || 'MT5 monitor failed')
+  return body as MT5Monitor
+}
+
 
