@@ -6,6 +6,7 @@ from app.core.config import settings
 from app.database.session import get_db
 from app.services.data_sources import ensure_seed_data, source_status_map
 from app.services.system_state import is_emergency_stop_active, set_emergency_stop
+from app.services.mt5_adapter import is_mt5_installed
 from app.database.models import ModelVersion
 
 router = APIRouter(tags=["system"])
@@ -65,6 +66,7 @@ def health(db: Session = Depends(get_db)):
             "economic_calendar": statuses.get("economic_calendar", "not_connected"),
             "news": statuses.get("news", "not_connected"),
             "broker": "paper_adapter_ready" if settings.trading_mode == "paper" else "not_configured",
+            "mt5": ("available" if is_mt5_installed() else "package_missing") if settings.mt5_enabled else "not_configured",
             "ai_models": ai_status,
         },
     }

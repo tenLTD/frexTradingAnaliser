@@ -1,4 +1,6 @@
-﻿from pydantic_settings import BaseSettings, SettingsConfigDict
+﻿from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
 
 
 class Settings(BaseSettings):
@@ -31,8 +33,15 @@ class Settings(BaseSettings):
     max_open_positions: int = 5
     require_stop_loss_take_profit: bool = True
 
+    mt5_enabled: bool = False
+    mt5_login: int | None = None
+    mt5_password: str | None = Field(default=None, repr=False)
+    mt5_server: str | None = None
+    mt5_terminal_path: str | None = None
+    mt5_allow_execution: bool = False
 
     cors_origins: str = "http://localhost:5173"
+
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
