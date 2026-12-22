@@ -1,5 +1,9 @@
-﻿from fastapi import FastAPI
+﻿from pathlib import Path
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+
 from app.core.config import settings
 from app.core.logging import setup_logging
 from app.database.session import Base, engine, SessionLocal
@@ -19,8 +23,11 @@ from app.api.mt5 import router as mt5_router
 
 from app.services.data_sources import ensure_seed_data
 
+WEB_DIR = Path(__file__).resolve().parents[1] / "web"
+
 
 def create_app() -> FastAPI:
+
     setup_logging()
     app = FastAPI(title=settings.app_name, debug=settings.debug)
 
@@ -55,6 +62,26 @@ def create_app() -> FastAPI:
     app.include_router(ai_router, prefix="/api")
     app.include_router(data_samples_router, prefix="/api")
     app.include_router(mt5_router, prefix="/api")
+
+    assets_dir = WEB_DIR / "assets"
+    if assets_dir.exists():
+        app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
+
+    @app.get("/", include_in_schema=False)
+    def web_index():
+        index = WEB_DIR / "index.html"
+        if index.exists():
+            return FileResponse(index)
+        raise HTTPException(status_code=404, detail="Dashboard not built")
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    def web_spa(full_path: str):
+        if full_path.startswith(("api/", "docs", "openapi.json", "redoc")):
+            raise HTTPException(status_code=404, detail="Not found")
+        index = WEB_DIR / "index.html"
+        if index.exists():
+            return FileResponse(index)
+        raise HTTPException(status_code=404, detail="Dashboard not built")
     return app
 
 
