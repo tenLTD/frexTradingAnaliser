@@ -29,6 +29,12 @@ class MT5Adapter:
     def initialized(self) -> bool:
         return self._initialized
 
+    def _ensure_connected(self) -> dict[str, Any] | None:
+        if self._initialized or not self.config.mt5_enabled or self.config.trading_mode == "live":
+            return None
+        result = self.connect()
+        return None if result.get("ok") else result
+
     def _credentials(self) -> dict[str, Any]:
         kwargs: dict[str, Any] = {}
         if self.config.mt5_terminal_path:
@@ -70,6 +76,7 @@ class MT5Adapter:
         return {"ok": True, "initialized": False}
 
     def status(self) -> dict[str, Any]:
+        conn_error = self._ensure_connected()
         base = {
             "available": self.available,
             "initialized": self._initialized,
@@ -78,7 +85,7 @@ class MT5Adapter:
             "execution_allowed": bool(self.config.mt5_allow_execution and self.config.trading_mode == "demo"),
             "connected": False,
             "account": None,
-            "error": None,
+            "error": conn_error["error"] if conn_error else None,
         }
         mt5 = _mt5_module()
         if mt5 is None or not self._initialized:
@@ -103,6 +110,9 @@ class MT5Adapter:
         return base
 
     def get_positions(self) -> dict[str, Any]:
+        conn_error = self._ensure_connected()
+        if conn_error:
+            return {"ok": False, **conn_error, "positions": []}
         mt5 = _mt5_module()
         if mt5 is None or not self._initialized:
             return {"ok": False, "error": "MT5 not connected", "positions": []}
@@ -131,6 +141,9 @@ class MT5Adapter:
         }
 
     def get_rates(self, symbol: str, timeframe: str = "H1", count: int = 100) -> dict[str, Any]:
+        conn_error = self._ensure_connected()
+        if conn_error:
+            return {"ok": False, **conn_error, "candles": []}
         mt5 = _mt5_module()
         if mt5 is None or not self._initialized:
             return {"ok": False, "error": "MT5 not connected", "candles": []}
