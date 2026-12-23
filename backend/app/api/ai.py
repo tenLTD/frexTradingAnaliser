@@ -4,7 +4,8 @@ from pydantic import BaseModel, Field
 from app.database.session import get_db
 from app.database.models import Instrument
 from app.services.data_sources import ensure_seed_data
-from app.services.ml_pipeline import train_baseline_model, list_model_versions
+from app.services.ml_pipeline import train_baseline_model, list_model_versions, validate_baseline_model
+
 
 router = APIRouter(prefix="/ai", tags=["ai"])
 
@@ -27,6 +28,15 @@ def train(payload: TrainRequest, db: Session = Depends(get_db)):
         raise HTTPException(status_code=400, detail=str(exc))
 
 
+@router.post("/models/{model_version_id}/validate")
+def validate_model(model_version_id: int, db: Session = Depends(get_db)):
+    try:
+        return validate_baseline_model(db, model_version_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
 @router.get("/models")
 def models(db: Session = Depends(get_db)):
     return list_model_versions(db)
+

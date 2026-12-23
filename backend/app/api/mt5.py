@@ -15,6 +15,7 @@ from app.services.system_state import is_emergency_stop_active
 from app.services.mt5_adapter import mt5_adapter
 from app.services.mt5_reconcile import monitor_mt5, reconcile_mt5_positions
 from app.services.mt5_validation import demo_validation_gates
+from app.services.ml_pipeline import has_validated_model
 
 router = APIRouter(prefix="/mt5", tags=["mt5"])
 
@@ -198,5 +199,5 @@ def validation(db: Session = Depends(get_db)):
         max_open_positions=settings.max_open_positions,
         require_stops=settings.require_stop_loss_take_profit,
         candle_count=candle_count,
-        ai_model_validated=False,
+        ai_model_validated=has_validated_model(db, symbol="EURUSD", timeframe="H1"),
     )

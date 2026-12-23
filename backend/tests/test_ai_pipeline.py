@@ -50,3 +50,9 @@ def test_train_baseline_model_endpoint():
     m = client.get('/api/ai/models')
     assert m.status_code == 200
     assert len(m.json()) >= 1
+
+    v = client.post(f"/api/ai/models/{b['model_version_id']}/validate")
+    assert v.status_code == 200
+    assert v.json()['ok'] is True
+    assert isinstance(v.json()['passed'], bool)
+

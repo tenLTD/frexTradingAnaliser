@@ -176,6 +176,53 @@ def train_baseline_model(db: Session, *, symbol: str, timeframe: str = "H1", lim
     }
 
 
+def validate_baseline_model(db: Session, model_version_id: int) -> dict[str, Any]:
+    mv = db.query(ModelVersion).filter(ModelVersion.id == model_version_id).first()
+    if mv is None:
+        raise ValueError("Model version not found")
+    path = Path(mv.artifact_path)
+    if not path.is_file():
+        raise ValueError("Model artifact file missing")
+    artifact = json.loads(path.read_text(encoding="utf-8"))
+    test = (artifact.get("metrics") or {}).get("test") or {}
+    samples = int(test.get("samples") or 0)
+    accuracy = float(test.get("accuracy") or 0.0)
+    brier = float(test.get("brier_score") or 1.0)
+    checks = {
+        "min_out_of_sample_samples": samples >= 20,
+        "beats_chance_accuracy": accuracy >= 0.55,
+        "brier_better_than_coin_flip": brier <= 0.25,
+    }
+    passed = all(checks.values())
+    if passed:
+        mv.status = "validated"
+        mv.notes = "Out-of-sample chronological test passed baseline thresholds. Research signal only; no profitability guarantee; never used for live execution."
+        db.commit()
+        db.refresh(mv)
+    return {
+        "ok": True,
+        "passed": passed,
+        "model_version_id": mv.id,
+        "status": mv.status,
+        "checks": checks,
+        "test_metrics": test,
+        "disclaimer": "Out-of-sample statistical check only. Not a profitability or live-trading approval.",
+    }
+
+
+def has_validated_model(db: Session, *, symbol: str = "EURUSD", timeframe: str = "H1") -> bool:
+    row = (
+        db.query(ModelVersion)
+        .filter(
+            ModelVersion.status == "validated",
+            ModelVersion.symbol == symbol,
+            ModelVersion.timeframe == timeframe,
+        )
+        .first()
+    )
+    return row is not None
+
+
 def list_model_versions(db: Session) -> list[dict[str, Any]]:
     rows = db.query(ModelVersion).order_by(ModelVersion.created_at.desc()).limit(50).all()
     return [{
