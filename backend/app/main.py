@@ -1,5 +1,8 @@
-﻿from pathlib import Path
-from fastapi import FastAPI, HTTPException
+﻿import base64
+import secrets
+from pathlib import Path
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -39,8 +42,30 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
 
+    @app.middleware("http")
+    async def dashboard_auth(request: Request, call_next):
+        user = settings.dashboard_username
+        password = settings.dashboard_password
+        if not user or not password:
+            return await call_next(request)
+        header = request.headers.get("authorization", "")
+        if header.startswith("Basic "):
+            try:
+                decoded = base64.b64decode(header[6:]).decode("utf-8")
+                supplied_user, _, supplied_password = decoded.partition(":")
+                if secrets.compare_digest(supplied_user, user) and secrets.compare_digest(supplied_password, password):
+                    return await call_next(request)
+            except Exception:
+                pass
+        return Response(
+            status_code=401,
+            headers={"WWW-Authenticate": 'Basic realm="Personal AI Trading System"'},
+            content="Authentication required",
+        )
+
     @app.on_event("startup")
     def on_startup() -> None:
+
         # Phase 1/2 convenience: create tables if missing. Alembic is configured for migrations.
         Base.metadata.create_all(bind=engine)
         db = SessionLocal()

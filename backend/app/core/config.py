@@ -40,6 +40,9 @@ class Settings(BaseSettings):
     mt5_terminal_path: str | None = None
     mt5_allow_execution: bool = False
 
+    dashboard_username: str | None = None
+    dashboard_password: str | None = Field(default=None, repr=False)
+
     cors_origins: str = "http://localhost:5173"
 
 
