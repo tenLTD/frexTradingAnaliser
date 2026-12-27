@@ -106,6 +106,7 @@ class MT5Adapter:
                 "margin": float(info.margin),
                 "margin_free": float(info.margin_free),
                 "leverage": int(info.leverage),
+                "trade_mode": self._trade_mode_label(mt5, info),
             }
         except Exception as exc:
             base["error"] = exc.__class__.__name__
@@ -180,6 +181,20 @@ class MT5Adapter:
         return {"ok": True, "symbol": symbol, "timeframe": timeframe.upper(), "candles": candles}
 
     @staticmethod
+    def _trade_mode_label(mt5, info) -> str:
+        mode = getattr(info, "trade_mode", None)
+        labels = {
+            "ACCOUNT_TRADE_MODE_DEMO": "demo",
+            "ACCOUNT_TRADE_MODE_CONTEST": "contest",
+            "ACCOUNT_TRADE_MODE_LIVE": "live",
+        }
+        for name, label in labels.items():
+            value = getattr(mt5, name, None)
+            if value is not None and mode == value:
+                return label
+        return "unknown"
+
+    @staticmethod
     def _filling_modes(mt5) -> list[int]:
         return [
             value
@@ -216,7 +231,10 @@ class MT5Adapter:
         status = self.status()
         if not status.get("connected") or status.get("account") is None:
             return {"ok": False, "error": "MT5 account not connected"}
-        if "demo" not in str(status["account"]["server"]).lower():
+        server = str(status["account"].get("server", "")).lower()
+        trade_mode = status["account"].get("trade_mode")
+        is_demo = trade_mode == "demo" or ("demo" in server and trade_mode != "live")
+        if not is_demo:
             return {"ok": False, "error": "MT5 account server is not a demo server"}
         return None
 

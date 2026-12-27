@@ -84,6 +84,7 @@ class FakeAccount:
     margin = 0.0
     margin_free = 100000.0
     leverage = 100
+    trade_mode = 0
 
 
 class FakeMT5:
@@ -96,6 +97,9 @@ class FakeMT5:
     ORDER_FILLING_RETURN = 1
     TRADE_RETCODE_DONE = 10009
     POSITION_TYPE_BUY = 0
+    ACCOUNT_TRADE_MODE_DEMO = 0
+    ACCOUNT_TRADE_MODE_LIVE = 1
+    ACCOUNT_TRADE_MODE_CONTEST = 2
 
     def initialize(self, **kwargs):
         return True
@@ -138,6 +142,7 @@ def test_demo_order_requires_demo_server(monkeypatch):
         def account_info(self):
             account = FakeAccount()
             account.server = 'Broker-Live'
+            account.trade_mode = self.ACCOUNT_TRADE_MODE_LIVE
             return account
 
     monkeypatch.setattr(mt5_adapter_module, '_mt5_module', lambda: LiveServerMT5())
@@ -148,6 +153,25 @@ def test_demo_order_requires_demo_server(monkeypatch):
     result = MT5Adapter(cfg).place_demo_order('EURUSD', 'BUY', 0.01, 1.06900, 1.07310)
     assert result['ok'] is False
     assert 'demo server' in result['error']
+
+
+def test_demo_order_allowed_on_broker_demo_server_via_trade_mode(monkeypatch):
+    class BrokerDemoMT5(FakeMT5):
+        def account_info(self):
+            account = FakeAccount()
+            account.server = 'XMGlobal-MT5 6'
+            account.trade_mode = self.ACCOUNT_TRADE_MODE_DEMO
+            return account
+
+    monkeypatch.setattr(mt5_adapter_module, '_mt5_module', lambda: BrokerDemoMT5())
+    cfg = DemoConfig()
+    cfg.trading_mode = 'demo'
+    cfg.mt5_allow_execution = True
+    cfg.mt5_enabled = True
+    adapter = MT5Adapter(cfg)
+    assert adapter.status()['account']['trade_mode'] == 'demo'
+    result = adapter.place_demo_order('EURUSD', 'BUY', 0.01, 1.06900, 1.07310)
+    assert result['ok'] is True
 
 
 def test_demo_order_allowed_with_valid_risk(monkeypatch):
@@ -227,6 +251,21 @@ def test_validation_gates_block_on_unsafe_state():
                                    require_stops=True, candle_count=500, ai_model_validated=False)
     assert result['ready_for_live'] is False
     assert 'execution_locked' in result['blocked_reasons']
+    assert 'ai_model_validated' in result['blocked_reasons']
+
+
+def test_validation_gates_allow_broker_demo_server_via_trade_mode():
+    status = {'connected': True, 'mode': 'demo', 'execution_allowed': False,
+              'account': {'server': 'XMGlobal-MT5 6', 'trade_mode': 'demo'}}
+    recon = {'consistent': True, 'untracked_in_db': [], 'missing_in_mt5': []}
+    mon = {'should_stop': False, 'alerts': []}
+    result = demo_validation_gates(status, recon, mon, live_trading_enabled=False,
+                                   automation_enabled=False, max_daily_loss_pct=4.0,
+                                   target_risk_reward=3.0, max_open_positions=5,
+                                   require_stops=True, candle_count=500, ai_model_validated=False)
+    demo_gate = next(g for g in result['gates'] if g['key'] == 'demo_server_only')
+    assert demo_gate['passed'] is True
+    assert 'demo_server_only' not in result['blocked_reasons']
     assert 'ai_model_validated' in result['blocked_reasons']
 
 

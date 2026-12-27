@@ -19,6 +19,8 @@ def demo_validation_gates(
 ) -> dict[str, Any]:
     account = status.get("account") or {}
     server = str(account.get("server") or "")
+    trade_mode = account.get("trade_mode")
+    is_demo_account = trade_mode == "demo" or ("demo" in server.lower() and trade_mode != "live")
     gates = [
         {
             "key": "mt5_connected",
@@ -30,8 +32,8 @@ def demo_validation_gates(
         {
             "key": "demo_server_only",
             "label": "Demo server and demo mode",
-            "passed": status.get("mode") == "demo" and "demo" in server.lower(),
-            "detail": f"mode={status.get('mode')}, server={server or 'unknown'}",
+            "passed": status.get("mode") == "demo" and is_demo_account,
+            "detail": f"mode={status.get('mode')}, server={server or 'unknown'}, trade_mode={trade_mode or 'unknown'}",
             "blocking": True,
         },
         {
