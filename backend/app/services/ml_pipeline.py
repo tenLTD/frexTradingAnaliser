@@ -229,7 +229,8 @@ def evaluate_walk_forward(
          "low": float(r.low), "close": float(r.close), "volume": float(r.volume)}
         for r in rows
     ]
-    X, y = _build_dataset(candles, lookback=60)
+    lookback = 60
+    X, y = _build_dataset(candles, lookback=lookback)
     if len(X) < train_window + test_window:
         raise ValueError("Not enough feature rows for walk-forward evaluation")
     cost_bps = _cost_per_flip_bps(spread_bps, slippage_bps, commission_bps)
@@ -240,7 +241,7 @@ def evaluate_walk_forward(
         test_X = X[start + train_window:start + train_window + test_window]
         test_y = y[start + train_window:start + train_window + test_window]
         probs = _predict_proba(w, test_X)
-        net_pct, flips = _walk_forward_returns(probs, candles, start + train_window + 1, cost_bps)
+        net_pct, flips = _walk_forward_returns(probs, candles, lookback + start + train_window, cost_bps)
         m = _metrics(test_y, probs)
         folds.append({
             "index": len(folds) + 1,
