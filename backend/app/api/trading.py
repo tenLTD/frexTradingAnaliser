@@ -10,7 +10,11 @@ from app.services.risk_engine import evaluate_trade_risk
 from app.services.paper_broker import place_paper_market_order, close_paper_position
 from app.services.system_state import is_emergency_stop_active
 from app.schemas.trading import PaperOrderCreate, OrderOut, PositionOut, TradeOut
-from app.services.auto_loop import evaluate_auto_decision
+from app.services.auto_loop import evaluate_auto_decision, run_demo_auto_once
+from app.services.decision_engine import analyze_setup
+from app.services.mt5_adapter import mt5_adapter
+from app.services.system_state import get_robot_status, is_emergency_stop_active, set_robot_status
+from app.core.config import settings
 from pydantic import BaseModel
 
 router = APIRouter(prefix="/trading", tags=["trading"])
@@ -175,4 +179,55 @@ def auto_run_once(payload: AutoRunRequest, db: Session = Depends(get_db)):
     return evaluate_auto_decision(
         db, dry_run=payload.dry_run,
         symbol=payload.symbol.upper().strip(), timeframe=payload.timeframe,
+    )
+
+
+class RobotStatusRequest(BaseModel):
+    status: str
+
+
+@router.get("/auto/status")
+def auto_status(db: Session = Depends(get_db)):
+    return {
+        "ok": True,
+        "robot_status": get_robot_status(db),
+        "emergency_stop": is_emergency_stop_active(db),
+        "trading_mode": settings.trading_mode,
+        "live_trading_enabled": bool(settings.live_trading_enabled),
+        "demo_execution_allowed": bool(settings.mt5_allow_execution),
+    }
+
+
+@router.post("/auto/status")
+def auto_status_set(payload: RobotStatusRequest, db: Session = Depends(get_db)):
+    if payload.status.strip().lower() == "running" and (
+        settings.trading_mode != "demo" or settings.live_trading_enabled
+    ):
+        return {"ok": False, "error": "Robot can only run in DEMO mode with LIVE_TRADING_ENABLED=false"}
+    return {"ok": True, **set_robot_status(db, payload.status)}
+
+
+@router.get("/auto/decision")
+def auto_decision(symbol: str = "EURUSD", timeframe: str = "H1", db: Session = Depends(get_db)):
+    sym, tf = symbol.upper().strip(), timeframe.upper().strip()
+    ctx = mt5_adapter.get_market_context(sym)
+    rates = mt5_adapter.get_rates(sym, tf, 240)
+    if not rates.get("ok"):
+        return {"ok": False, **rates}
+    candles = [
+        {"timestamp": c["time"], "open": c["open"], "high": c["high"],
+         "low": c["low"], "close": c["close"], "volume": c["tick_volume"]}
+        for c in rates["candles"]
+    ]
+    return analyze_setup(
+        db, symbol=sym, timeframe=tf, candles=candles,
+        spread=ctx.get("spread") if ctx.get("ok") else None,
+        allow_unavailable_fundamental=True,
+    )
+
+
+@router.post("/auto/demo/run-once")
+def auto_demo_run_once(payload: AutoRunRequest, db: Session = Depends(get_db)):
+    return run_demo_auto_once(
+        db, symbol=payload.symbol.upper().strip(), timeframe=payload.timeframe,
     )

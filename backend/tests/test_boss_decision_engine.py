@@ -1,0 +1,43 @@
+from fastapi.testclient import TestClient
+from app.main import app
+from app.core.config import settings
+from app.database.session import get_db
+from app.services.decision_engine import analyze_setup
+from tests.test_ai_pipeline import make_client
+
+
+def _candles(n=120, start=1.1000, step=0.0004):
+    out = []
+    for i in range(n):
+        c = start + i * step
+        out.append({"timestamp": i, "open": c - step / 2, "high": c + step,
+                    "low": c - step, "close": c, "volume": 100.0})
+    return out
+
+
+def test_decision_engine_modules_and_prefers_wait():
+    make_client()
+    db = next(app.dependency_overrides[get_db]())
+    d = analyze_setup(db, symbol="EURUSD", timeframe="H1", candles=_candles(), spread=0.0001)
+    assert d["ok"] is True
+    assert d["action"] in {"BUY", "SELL", "WAIT"}
+    assert set(d["modules"]) >= {"market_structure", "price_action", "liquidity",
+                                 "institutional", "volatility", "fundamental", "strategy_selection"}
+    assert d["disclaimer"].startswith("Heuristic")
+
+
+def test_demo_auto_requires_robot_running():
+    r = TestClient(app).post('/api/trading/auto/demo/run-once', json={})
+    assert r.status_code == 200
+    b = r.json()
+    assert b['ok'] is True
+    assert b['action'] == 'none'
+    assert 'robot_running' in b['blocked_reasons']
+
+
+def test_robot_cannot_run_in_live_mode(monkeypatch):
+    monkeypatch.setattr(settings, 'trading_mode', 'live', raising=False)
+    monkeypatch.setattr(settings, 'live_trading_enabled', True, raising=False)
+    r = TestClient(app).post('/api/trading/auto/status', json={'status': 'Running'})
+    assert r.status_code == 200
+    assert r.json()['ok'] is False

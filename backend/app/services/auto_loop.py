@@ -1,16 +1,19 @@
 from __future__ import annotations
 
 import json
+import math
+from datetime import datetime, time, timezone
 from pathlib import Path
 from typing import Any
 from sqlalchemy.orm import Session
 from app.core.config import settings
-from app.database.models import MarketCandle, ModelVersion
+from app.database.models import MarketCandle, ModelVersion, Order
 from app.services.audit import log_event
+from app.services.decision_engine import analyze_setup
 from app.services.ml_pipeline import _features_from_window, _predict_proba, has_validated_model
 from app.services.mt5_adapter import mt5_adapter
 from app.services.mt5_reconcile import monitor_mt5, reconcile_mt5_positions
-from app.services.system_state import is_emergency_stop_active
+from app.services.system_state import get_robot_status, is_emergency_stop_active
 
 
 def _latest_signal(db: Session, symbol: str, timeframe: str) -> dict[str, Any]:
@@ -104,4 +107,156 @@ def evaluate_auto_decision(
     result["order"] = order
     log_event(db, component="auto_loop", action="live_decision", message="Auto live decision evaluated",
               details={"ready": ready, "side": signal["side"], "action": result["action"]})
+    return result
+
+
+def _trades_opened_today(db: Session, symbol: str) -> int:
+    now = datetime.now(timezone.utc)
+    start = datetime.combine(now.date(), time.min, tzinfo=timezone.utc)
+    return (
+        db.query(Order)
+        .filter(Order.mode == "demo", Order.symbol == symbol.upper(), Order.created_at >= start)
+        .count()
+    )
+
+
+def _size_volume(ctx: dict[str, Any], equity: float, risk_pct: float, entry: float, stop_loss: float) -> float | None:
+    tick_size = max(float(ctx.get("trade_tick_size") or 0.00001), 1e-12)
+    tick_value = max(float(ctx.get("trade_tick_value") or 1.0), 1e-12)
+    loss_per_lot = (abs(entry - stop_loss) / tick_size) * tick_value
+    if loss_per_lot <= 0:
+        return None
+    risk_amount = equity * (risk_pct / 100.0)
+    raw = risk_amount / loss_per_lot
+    step = max(float(ctx.get("volume_step") or 0.01), 1e-6)
+    vmin = float(ctx.get("volume_min") or 0.01)
+    vmax = float(ctx.get("volume_max") or 100.0)
+    vol = math.floor(raw / step + 1e-9) * step
+    if vol < vmin or vol > vmax or vol <= 0:
+        return None
+    return round(vol, 6)
+
+
+def run_demo_auto_once(
+    db: Session,
+    *,
+    symbol: str = "EURUSD",
+    timeframe: str = "H1",
+    config=settings,
+) -> dict[str, Any]:
+    sym = symbol.upper().strip()
+    tf = timeframe.upper().strip()
+    emergency = is_emergency_stop_active(db)
+    robot_status = get_robot_status(db)
+    status = mt5_adapter.status()
+    positions = mt5_adapter.get_positions() if status.get("connected") else {"ok": False, "positions": []}
+    reconciliation = (
+        reconcile_mt5_positions(db, positions.get("positions", []))
+        if positions.get("ok")
+        else {"ok": False, "consistent": False, "untracked_in_db": [], "missing_in_mt5": []}
+    )
+    monitor = monitor_mt5(
+        db, status, positions, reconciliation,
+        max_daily_loss_pct=config.max_daily_loss_pct,
+        max_open_positions=config.max_open_positions,
+        require_stops=config.require_stop_loss_take_profit,
+        emergency_stop=emergency,
+    )
+    result: dict[str, Any] = {
+        "ok": True, "mode": "demo", "robot_status": robot_status,
+        "symbol": sym, "timeframe": tf, "action": "none", "decision": None,
+        "order": None, "closed_positions": [], "blocked_reasons": [],
+        "disclaimer": "Demo autonomous cycle. Live trading remains disabled.",
+    }
+    guards = {
+        "robot_running": robot_status == "Running",
+        "emergency_stop_clear": not emergency,
+        "demo_mode": config.trading_mode == "demo" and not config.live_trading_enabled,
+        "demo_execution_allowed": bool(config.mt5_allow_execution),
+        "mt5_connected": bool(status.get("connected")),
+        "demo_mt5_account": (status.get("account") or {}).get("trade_mode") == "demo",
+        "reconciliation_consistent": bool(reconciliation.get("consistent")),
+        "no_monitor_alerts": not monitor.get("should_stop") and not monitor.get("alerts"),
+    }
+    blocked = [k for k, v in guards.items() if not v]
+    result["checks"] = guards
+    if blocked:
+        result["blocked_reasons"] = blocked
+        return result
+
+    ctx = mt5_adapter.get_market_context(sym)
+    if not ctx.get("ok"):
+        result["blocked_reasons"] = ["market_context_unavailable", ctx.get("error", "")]
+        return result
+    rows = (
+        db.query(MarketCandle)
+        .filter(MarketCandle.instrument_symbol == sym, MarketCandle.timeframe == tf)
+        .order_by(MarketCandle.timestamp.asc())
+        .limit(240)
+        .all()
+    )
+    candles = [
+        {"timestamp": r.timestamp, "open": float(r.open), "high": float(r.high),
+         "low": float(r.low), "close": float(r.close), "volume": float(r.volume)}
+        for r in rows
+    ]
+    decision = analyze_setup(
+        db, symbol=sym, timeframe=tf, candles=candles,
+        spread=ctx["spread"], allow_unavailable_fundamental=True,
+    )
+    result["decision"] = decision
+    candle_key = int(candles[-1]["timestamp"].timestamp()) if candles else 0
+
+    open_sym = [p for p in positions.get("positions", []) if str(p.get("symbol", "")).upper() == sym]
+    for p in open_sym:
+        side = str(p.get("type", "")).upper()
+        contrary = (side == "BUY" and decision["action"] == "SELL") or (side == "SELL" and decision["action"] == "BUY")
+        if contrary or monitor.get("should_stop"):
+            closed = mt5_adapter.close_demo_position(int(p["ticket"]))
+            result["closed_positions"].append({"ticket": p["ticket"], "result": closed})
+            log_event(db, component="auto_loop", action="demo_close", message="Closed demo position on setup invalidation",
+                      details={"ticket": p["ticket"], "reason": "contrary_setup" if contrary else "monitor_stop"})
+
+    if decision["action"] not in {"BUY", "SELL"} or monitor.get("should_stop"):
+        result["action"] = decision["action"] if decision["action"] != "WAIT" else "wait"
+        return result
+
+    idempotency_key = f"demo-auto:{sym}:{tf}:{candle_key}:{decision['action']}"
+    if db.query(Order).filter(Order.idempotency_key == idempotency_key).first() is not None:
+        result["action"] = "duplicate_candle_skipped"
+        return result
+
+    account = status["account"]
+    entry = float(ctx["ask"] if decision["action"] == "BUY" else ctx["bid"])
+    plan = decision["plan"]
+    sl = float(plan["stop_loss"])
+    tp = float(plan["take_profit"])
+    if decision["action"] == "BUY" and sl >= entry:
+        sl = round(entry - abs(plan["stop_loss"] - plan["entry_price"]), ctx["digits"])
+        tp = round(entry + abs(plan["take_profit"] - plan["entry_price"]), ctx["digits"])
+    elif decision["action"] == "SELL" and sl <= entry:
+        sl = round(entry + abs(plan["stop_loss"] - plan["entry_price"]), ctx["digits"])
+        tp = round(entry - abs(plan["take_profit"] - plan["entry_price"]), ctx["digits"])
+    volume = _size_volume(ctx, float(account["equity"]), config.risk_per_trade_pct, entry, sl)
+    if volume is None:
+        result["blocked_reasons"] = ["position_size_below_min_lot"]
+        return result
+    order = mt5_adapter.place_demo_order(
+        sym, decision["action"], volume, sl, tp,
+        trades_today=_trades_opened_today(db, sym), emergency_stop=emergency,
+    )
+    result["order"] = order
+    result["action"] = "order_submitted" if order.get("ok") else "order_rejected"
+    if order.get("ok"):
+        db.add(Order(
+            created_at=datetime.now(timezone.utc), symbol=sym, timeframe=tf,
+            side=decision["action"], order_type="market", quantity=volume,
+            requested_price=entry, stop_loss=sl, take_profit=tp,
+            status="filled", mode="demo", broker=str(account.get("server", "mt5_demo")),
+            reason="auto_demo_decision", idempotency_key=idempotency_key, is_simulated=False,
+        ))
+        db.commit()
+    log_event(db, component="auto_loop", action="demo_decision", message="Demo autonomous decision evaluated",
+              details={"action": decision["action"], "confidence": decision["confidence"],
+                       "strategy": decision["strategy"], "order_ok": bool(order.get("ok"))})
     return result

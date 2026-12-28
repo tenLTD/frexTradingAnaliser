@@ -180,6 +180,35 @@ class MT5Adapter:
         ]
         return {"ok": True, "symbol": symbol, "timeframe": timeframe.upper(), "candles": candles}
 
+    def get_market_context(self, symbol: str) -> dict[str, Any]:
+        conn_error = self._ensure_connected()
+        if conn_error:
+            return {"ok": False, **conn_error}
+        mt5 = _mt5_module()
+        if mt5 is None or not self._initialized:
+            return {"ok": False, "error": "MT5 not connected"}
+        sym = symbol.upper().strip()
+        try:
+            tick = mt5.symbol_info_tick(sym)
+            info = mt5.symbol_info(sym)
+        except Exception as exc:
+            return {"ok": False, "error": exc.__class__.__name__}
+        if tick is None or info is None:
+            return {"ok": False, "error": "No tick or symbol info for symbol"}
+        ask, bid = float(tick.ask), float(tick.bid)
+        return {
+            "ok": True, "symbol": sym, "ask": ask, "bid": bid,
+            "spread": round(ask - bid, 8),
+            "digits": int(getattr(info, "digits", 5)),
+            "volume_min": float(getattr(info, "volume_min", 0.01)),
+            "volume_max": float(getattr(info, "volume_max", 100.0)),
+            "volume_step": float(getattr(info, "volume_step", 0.01)),
+            "trade_tick_size": float(getattr(info, "trade_tick_size", 0.00001)),
+            "trade_tick_value": float(getattr(info, "trade_tick_value", 1.0)),
+            "trade_contract_size": float(getattr(info, "trade_contract_size", 100000.0)),
+            "time": getattr(tick, "time", None),
+        }
+
     @staticmethod
     def _trade_mode_label(mt5, info) -> str:
         mode = getattr(info, "trade_mode", None)
