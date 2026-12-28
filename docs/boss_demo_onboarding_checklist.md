@@ -4,6 +4,7 @@ Purpose: test the system on the boss's broker **demo** account first, with clear
 
 ## A. Written authorization (before any access)
 Purpose: protects both sides and makes limits explicit.
+- [ ] Fill and sign `docs/boss_demo_authorization_template.md` (demo only; does not authorize live).
 - [ ] Boss name/company and account owner confirmed in writing.
 - [ ] Written permission states: demo only (or later scope), start/end date, who can stop it.
 - [ ] Risk limits written: max loss per day (%/$), max open positions, max lot/size, symbols allowed, SL/TP required.
