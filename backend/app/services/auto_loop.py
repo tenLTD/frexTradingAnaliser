@@ -225,6 +225,7 @@ def run_demo_auto_once(
     decision = analyze_setup(
         db, symbol=sym, timeframe=tf, candles=candles,
         spread=ctx["spread"], allow_unavailable_fundamental=True,
+        min_confirmations=config.demo_min_confirmations,
     )
     result["decision"] = decision
     candle_key = int(candles[-1]["timestamp"]) if candles else 0

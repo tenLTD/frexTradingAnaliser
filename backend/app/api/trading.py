@@ -224,6 +224,7 @@ def auto_decision(symbol: str = "EURUSD", timeframe: str = "H1", db: Session = D
         db, symbol=sym, timeframe=tf, candles=candles,
         spread=ctx.get("spread") if ctx.get("ok") else None,
         allow_unavailable_fundamental=True,
+        min_confirmations=settings.demo_min_confirmations,
     )
 
 

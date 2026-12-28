@@ -41,6 +41,8 @@ class Settings(BaseSettings):
     mt5_allow_execution: bool = False
     live_owner_approved: bool = False
     live_max_notional_usd: float = 2000.0
+    demo_min_confirmations: int = 2
+    live_min_confirmations: int = 3
 
     dashboard_username: str | None = None
     dashboard_password: str | None = Field(default=None, repr=False)
