@@ -260,6 +260,12 @@ def run_demo_auto_once(
     elif decision["action"] == "SELL" and sl <= entry:
         sl = round(entry + abs(plan["stop_loss"] - plan["entry_price"]), ctx["digits"])
         tp = round(entry - abs(plan["take_profit"] - plan["entry_price"]), ctx["digits"])
+    tick_size = max(float(ctx.get("trade_tick_size") or 0.00001), 1e-12)
+    stop_dist = abs(entry - sl)
+    if stop_dist > 0:
+        min_reward = stop_dist * 3.0 + tick_size
+        if abs(tp - entry) < min_reward:
+            tp = round(entry + min_reward, ctx["digits"]) if decision["action"] == "BUY" else round(entry - min_reward, ctx["digits"])
     volume = _size_volume(ctx, float(account["equity"]), config.risk_per_trade_pct, entry, sl)
     if volume is None:
         result["blocked_reasons"] = ["position_size_below_min_lot"]

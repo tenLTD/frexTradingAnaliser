@@ -89,7 +89,7 @@ def evaluate_trade_risk(
         reward_distance = abs(take_profit - entry_price)
         if stop_distance > 0 and target_risk_reward is not None:
             rr = reward_distance / stop_distance
-            if rr < target_risk_reward:
+            if rr + 1e-6 < target_risk_reward:
                 reasons.append(f"Risk-to-reward below required minimum ({rr:.2f} < {target_risk_reward:.2f}).")
 
     if spread is not None and max_spread is not None and spread > max_spread:
