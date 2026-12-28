@@ -194,10 +194,20 @@ def _volatility(candles: list[dict[str, Any]], atr: float | None, spread: float 
     close = float(candles[-1]["close"]) if candles else 0.0
     atr_pct = (atr / close * 100.0) if atr and close else None
     regime = "unknown"
-    if atr_pct is not None:
-        regime = "high" if atr_pct >= 0.15 else ("low" if atr_pct <= 0.03 else "normal")
+    ratio = None
+    if atr:
+        window = candles[-100:]
+        trs = []
+        for i in range(max(1, len(window) - 14), len(window)):
+            h, l = float(window[i]["high"]), float(window[i]["low"])
+            pc = float(window[i - 1]["close"])
+            trs.append(max(h - l, abs(h - pc), abs(l - pc)))
+        median_atr = sorted(trs)[len(trs) // 2] if trs else None
+        ratio = round(atr / median_atr, 4) if median_atr and median_atr > 0 else None
+        if ratio is not None:
+            regime = "high" if ratio >= 1.8 else ("low" if ratio <= 0.5 else "normal")
     return {"status": "ok" if atr else "insufficient", "atr": atr, "atr_pct": atr_pct,
-            "regime": regime, "spread": spread}
+            "atr_vs_median": ratio, "regime": regime, "spread": spread}
 
 
 def _fundamental(db: Session) -> dict[str, Any]:
