@@ -55,4 +55,21 @@ def test_train_baseline_model_endpoint():
     assert v.status_code == 200
     assert v.json()['ok'] is True
     assert isinstance(v.json()['passed'], bool)
+    assert 'walk_forward_consistent_net_of_cost' in v.json()['checks']
+
+
+def test_walk_forward_endpoint_reports_cost_aware_folds():
+    client = make_client()
+    seed_candles(client)
+    r = client.post('/api/ai/walk-forward', json={
+        'symbol': 'EURUSD', 'timeframe': 'H1', 'limit': 160,
+        'train_window': 60, 'test_window': 30, 'max_folds': 2,
+    })
+    assert r.status_code == 200
+    b = r.json()
+    assert b['ok'] is True
+    assert b['cost_bps_per_flip'] > 0
+    assert 1 <= len(b['folds']) <= 2
+    assert isinstance(b['consistent'], bool)
+    assert 'net_return_pct' in b['folds'][0]
 

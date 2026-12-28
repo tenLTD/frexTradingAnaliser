@@ -176,6 +176,108 @@ def train_baseline_model(db: Session, *, symbol: str, timeframe: str = "H1", lim
     }
 
 
+def _cost_per_flip_bps(spread_bps: float, slippage_bps: float, commission_bps: float) -> float:
+    return float(spread_bps) + float(slippage_bps) + float(commission_bps)
+
+
+def _walk_forward_returns(
+    probs: list[float],
+    candles: list[dict[str, Any]],
+    start: int,
+    cost_bps: float,
+) -> tuple[float, int]:
+    equity = 1.0
+    flips = 0
+    prev_side = 0
+    for offset, p in enumerate(probs):
+        i = start + offset
+        if i + 1 >= len(candles):
+            break
+        side = 1 if p >= 0.5 else -1
+        cost = 0.0
+        if side != prev_side:
+            flips += 1
+            cost = cost_bps / 10000.0
+            prev_side = side
+        bar_return = (float(candles[i + 1]["close"]) - float(candles[i]["close"])) / float(candles[i]["close"])
+        equity *= max(0.0, 1.0 + side * bar_return - cost)
+    return (equity - 1.0) * 100.0, flips
+
+
+def evaluate_walk_forward(
+    db: Session,
+    *,
+    symbol: str,
+    timeframe: str = "H1",
+    limit: int = 1000,
+    train_window: int = 300,
+    test_window: int = 100,
+    max_folds: int = 4,
+    spread_bps: float = 1.0,
+    slippage_bps: float = 0.2,
+    commission_bps: float = 0.5,
+) -> dict[str, Any]:
+    rows = (
+        db.query(MarketCandle)
+        .filter(MarketCandle.instrument_symbol == symbol, MarketCandle.timeframe == timeframe)
+        .order_by(MarketCandle.timestamp.asc())
+        .limit(limit)
+        .all()
+    )
+    candles = [
+        {"timestamp": r.timestamp, "open": float(r.open), "high": float(r.high),
+         "low": float(r.low), "close": float(r.close), "volume": float(r.volume)}
+        for r in rows
+    ]
+    X, y = _build_dataset(candles, lookback=60)
+    if len(X) < train_window + test_window:
+        raise ValueError("Not enough feature rows for walk-forward evaluation")
+    cost_bps = _cost_per_flip_bps(spread_bps, slippage_bps, commission_bps)
+    folds: list[dict[str, Any]] = []
+    start = 0
+    while start + train_window + test_window <= len(X) and len(folds) < max_folds:
+        w = _train_logistic(X[start:start + train_window], y[start:start + train_window])
+        test_X = X[start + train_window:start + train_window + test_window]
+        test_y = y[start + train_window:start + train_window + test_window]
+        probs = _predict_proba(w, test_X)
+        net_pct, flips = _walk_forward_returns(probs, candles, start + train_window + 1, cost_bps)
+        m = _metrics(test_y, probs)
+        folds.append({
+            "index": len(folds) + 1,
+            "train_start": start,
+            "test_start": start + train_window,
+            "samples": m["samples"],
+            "accuracy": m["accuracy"],
+            "brier_score": m["brier_score"],
+            "net_return_pct": round(net_pct, 4),
+            "position_flips": flips,
+        })
+        start += test_window
+    if not folds:
+        raise ValueError("No walk-forward folds could be built")
+    mean_accuracy = round(sum(f["accuracy"] for f in folds) / len(folds), 4)
+    mean_brier = round(sum(f["brier_score"] for f in folds) / len(folds), 6)
+    positive_folds = sum(1 for f in folds if f["net_return_pct"] > 0)
+    consistent = (
+        mean_accuracy >= 0.55
+        and mean_brier <= 0.25
+        and positive_folds == len(folds)
+    )
+    return {
+        "ok": True,
+        "symbol": symbol,
+        "timeframe": timeframe,
+        "cost_bps_per_flip": round(cost_bps, 4),
+        "folds": folds,
+        "mean_accuracy": mean_accuracy,
+        "mean_brier": mean_brier,
+        "positive_folds": positive_folds,
+        "total_folds": len(folds),
+        "consistent": consistent,
+        "disclaimer": "Walk-forward statistical check net of explicit costs. Not a profitability guarantee or live-trading approval.",
+    }
+
+
 def validate_baseline_model(db: Session, model_version_id: int) -> dict[str, Any]:
     mv = db.query(ModelVersion).filter(ModelVersion.id == model_version_id).first()
     if mv is None:
@@ -188,15 +290,26 @@ def validate_baseline_model(db: Session, model_version_id: int) -> dict[str, Any
     samples = int(test.get("samples") or 0)
     accuracy = float(test.get("accuracy") or 0.0)
     brier = float(test.get("brier_score") or 1.0)
+    try:
+        wf = evaluate_walk_forward(
+            db,
+            symbol=str(artifact.get("symbol") or mv.symbol),
+            timeframe=str(artifact.get("timeframe") or mv.timeframe),
+        )
+        wf_consistent = bool(wf.get("consistent"))
+    except ValueError:
+        wf = None
+        wf_consistent = False
     checks = {
         "min_out_of_sample_samples": samples >= 20,
         "beats_chance_accuracy": accuracy >= 0.55,
         "brier_better_than_coin_flip": brier <= 0.25,
+        "walk_forward_consistent_net_of_cost": wf_consistent,
     }
     passed = all(checks.values())
     if passed:
         mv.status = "validated"
-        mv.notes = "Out-of-sample chronological test passed baseline thresholds. Research signal only; no profitability guarantee; never used for live execution."
+        mv.notes = "Out-of-sample test and cost-aware walk-forward passed baseline thresholds. Research signal only; no profitability guarantee; never used for live execution."
         db.commit()
         db.refresh(mv)
     return {
@@ -206,7 +319,8 @@ def validate_baseline_model(db: Session, model_version_id: int) -> dict[str, Any
         "status": mv.status,
         "checks": checks,
         "test_metrics": test,
-        "disclaimer": "Out-of-sample statistical check only. Not a profitability or live-trading approval.",
+        "walk_forward": wf,
+        "disclaimer": "Out-of-sample and walk-forward statistical checks only. Not a profitability or live-trading approval.",
     }
 
 

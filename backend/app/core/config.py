@@ -39,6 +39,8 @@ class Settings(BaseSettings):
     mt5_server: str | None = None
     mt5_terminal_path: str | None = None
     mt5_allow_execution: bool = False
+    live_owner_approved: bool = False
+    live_max_notional_usd: float = 2000.0
 
     dashboard_username: str | None = None
     dashboard_password: str | None = Field(default=None, repr=False)

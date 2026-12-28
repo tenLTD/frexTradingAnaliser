@@ -10,6 +10,8 @@ from app.services.risk_engine import evaluate_trade_risk
 from app.services.paper_broker import place_paper_market_order, close_paper_position
 from app.services.system_state import is_emergency_stop_active
 from app.schemas.trading import PaperOrderCreate, OrderOut, PositionOut, TradeOut
+from app.services.auto_loop import evaluate_auto_decision
+from pydantic import BaseModel
 
 router = APIRouter(prefix="/trading", tags=["trading"])
 
@@ -160,3 +162,17 @@ def close_position(position_id: int, db: Session = Depends(get_db)):
 @router.get("/trades", response_model=list[TradeOut])
 def list_trades(db: Session = Depends(get_db)):
     return db.query(Trade).order_by(Trade.created_at.desc()).limit(100).all()
+
+
+class AutoRunRequest(BaseModel):
+    dry_run: bool = True
+    symbol: str = "EURUSD"
+    timeframe: str = "H1"
+
+
+@router.post("/auto/run-once")
+def auto_run_once(payload: AutoRunRequest, db: Session = Depends(get_db)):
+    return evaluate_auto_decision(
+        db, dry_run=payload.dry_run,
+        symbol=payload.symbol.upper().strip(), timeframe=payload.timeframe,
+    )

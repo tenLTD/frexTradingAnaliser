@@ -238,6 +238,22 @@ class MT5Adapter:
             return {"ok": False, "error": "MT5 account server is not a demo server"}
         return None
 
+    def _live_execution_guard(self) -> dict[str, Any] | None:
+        cfg = self.config
+        if cfg.trading_mode != "live":
+            return {"ok": False, "error": "Live execution requires TRADING_MODE=live"}
+        if not (cfg.live_trading_enabled and cfg.automation_enabled and cfg.live_owner_approved):
+            return {"ok": False, "error": "Live execution requires LIVE_TRADING_ENABLED=true, AUTOMATION_ENABLED=true and LIVE_OWNER_APPROVED=true"}
+        conn_error = self._ensure_connected()
+        if conn_error:
+            return {"ok": False, **conn_error}
+        status = self.status()
+        if not status.get("connected") or status.get("account") is None:
+            return {"ok": False, "error": "MT5 account not connected"}
+        if status["account"].get("trade_mode") != "live":
+            return {"ok": False, "error": "Live execution requires a live MT5 account (trade_mode=live)"}
+        return None
+
     def _evaluate_demo_risk(
         self,
         *,
@@ -356,6 +372,74 @@ class MT5Adapter:
             "take_profit": float(take_profit),
             "order": getattr(result, "order", None),
             "deal": getattr(result, "deal", None),
+            "max_position_size": decision.max_position_size,
+        }
+
+    def place_live_order(
+        self,
+        symbol: str,
+        side: str,
+        volume: float,
+        stop_loss: float,
+        take_profit: float,
+        *,
+        emergency_stop: bool = False,
+    ) -> dict[str, Any]:
+        blocked = self._live_execution_guard()
+        if blocked:
+            return blocked
+        if emergency_stop:
+            return {"ok": False, "error": "Emergency stop is active"}
+        mt5 = _mt5_module()
+        if mt5 is None:
+            return {"ok": False, "error": "MetaTrader5 package unavailable"}
+        sym = symbol.upper().strip()
+        side = side.upper().strip()
+        if side not in {"BUY", "SELL"}:
+            return {"ok": False, "error": "Invalid side"}
+        tick = mt5.symbol_info_tick(sym)
+        if tick is None:
+            return {"ok": False, "error": "No tick data for symbol"}
+        entry = float(tick.ask if side == "BUY" else tick.bid)
+        account = self.status()["account"]
+        positions = mt5.positions_get() or []
+        notional = entry * float(volume) * 100000.0
+        if notional > float(self.config.live_max_notional_usd):
+            return {"ok": False, "error": "Live order notional exceeds LIVE_MAX_NOTIONAL_USD"}
+        hard_reasons, decision = self._evaluate_demo_risk(
+            side=side, volume=volume, entry=entry, stop_loss=stop_loss,
+            take_profit=take_profit, account=account,
+            open_positions_count=len(positions), trades_today=len(positions),
+            emergency_stop=emergency_stop,
+        )
+        if hard_reasons:
+            return {"ok": False, "error": "Risk engine rejected live order", "reasons": hard_reasons}
+        request = {
+            "action": mt5.TRADE_ACTION_DEAL,
+            "symbol": sym,
+            "volume": float(volume),
+            "type": mt5.ORDER_TYPE_BUY if side == "BUY" else mt5.ORDER_TYPE_SELL,
+            "price": entry,
+            "sl": float(stop_loss),
+            "tp": float(take_profit),
+            "deviation": 20,
+            "magic": 20261222,
+            "comment": "frex-live",
+            "type_time": mt5.ORDER_TIME_GTC,
+        }
+        try:
+            request, check_error = self._check_with_filling(mt5, request, "live order")
+            if check_error:
+                return check_error
+            result = mt5.order_send(request)
+            if result is None or getattr(result, "retcode", None) != getattr(mt5, "TRADE_RETCODE_DONE", 10009):
+                return {"ok": False, "error": "MT5 live order rejected", "retcode": getattr(result, "retcode", None), "comment": getattr(result, "comment", None)}
+        except Exception as exc:
+            return {"ok": False, "error": f"MT5 live order failed: {exc.__class__.__name__}"}
+        return {
+            "ok": True, "symbol": sym, "side": side, "volume": float(volume),
+            "entry_price": entry, "stop_loss": float(stop_loss), "take_profit": float(take_profit),
+            "order": getattr(result, "order", None), "deal": getattr(result, "deal", None),
             "max_position_size": decision.max_position_size,
         }
 
