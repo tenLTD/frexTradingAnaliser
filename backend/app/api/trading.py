@@ -236,12 +236,14 @@ def auto_demo_run_once(payload: AutoRunRequest, db: Session = Depends(get_db)):
 
 class AutoScanRequest(BaseModel):
     symbols: list[str] | None = None
-    timeframe: str = "H1"
+    timeframes: list[str] | None = None
 
 
 @router.post("/auto/demo/scan")
 def auto_demo_scan(payload: AutoScanRequest, db: Session = Depends(get_db)):
-    kwargs: dict[str, Any] = {"timeframe": payload.timeframe}
+    kwargs: dict[str, Any] = {}
     if payload.symbols:
         kwargs["symbols"] = [s.upper().strip() for s in payload.symbols]
+    if payload.timeframes:
+        kwargs["timeframes"] = [t.upper().strip() for t in payload.timeframes]
     return run_demo_auto_scan(db, **kwargs)
