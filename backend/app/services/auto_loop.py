@@ -188,24 +188,21 @@ def run_demo_auto_once(
     if not ctx.get("ok"):
         result["blocked_reasons"] = ["market_context_unavailable", ctx.get("error", "")]
         return result
-    rows = (
-        db.query(MarketCandle)
-        .filter(MarketCandle.instrument_symbol == sym, MarketCandle.timeframe == tf)
-        .order_by(MarketCandle.timestamp.asc())
-        .limit(240)
-        .all()
-    )
+    rates = mt5_adapter.get_rates(sym, tf, 240)
+    if not rates.get("ok"):
+        result["blocked_reasons"] = ["rates_unavailable", rates.get("error", "")]
+        return result
     candles = [
-        {"timestamp": r.timestamp, "open": float(r.open), "high": float(r.high),
-         "low": float(r.low), "close": float(r.close), "volume": float(r.volume)}
-        for r in rows
+        {"timestamp": c["time"], "open": c["open"], "high": c["high"],
+         "low": c["low"], "close": c["close"], "volume": c["tick_volume"]}
+        for c in rates["candles"]
     ]
     decision = analyze_setup(
         db, symbol=sym, timeframe=tf, candles=candles,
         spread=ctx["spread"], allow_unavailable_fundamental=True,
     )
     result["decision"] = decision
-    candle_key = int(candles[-1]["timestamp"].timestamp()) if candles else 0
+    candle_key = int(candles[-1]["timestamp"]) if candles else 0
 
     open_sym = [p for p in positions.get("positions", []) if str(p.get("symbol", "")).upper() == sym]
     for p in open_sym:

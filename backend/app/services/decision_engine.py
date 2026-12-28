@@ -267,13 +267,14 @@ def analyze_setup(
         reasons.append("Fundamental feed unavailable; WAIT required")
     if volatility["regime"] == "high" or volatility["regime"] == "unknown" or atr is None:
         reasons.append(f"Volatility unsuitable: {volatility['regime']}")
-    if spread is not None and atr is not None and spread > 0.15 * atr:
+    if spread is not None and atr is not None and spread > 0.35 * atr:
         reasons.append("Spread too wide relative to ATR")
 
     votes = {"BUY": 0, "SELL": 0}
+    bias_map = {"bullish": "BUY", "bearish": "SELL"}
     for name in ("market_structure", "price_action", "liquidity", "institutional"):
-        bias = modules[name].get("bias")
-        if bias in votes:
+        bias = bias_map.get(modules[name].get("bias"))
+        if bias:
             votes[bias] += 1
     direction = "BUY" if votes["BUY"] > votes["SELL"] else ("SELL" if votes["SELL"] > votes["BUY"] else "WAIT")
     confirmations = votes[direction] if direction in votes else 0
@@ -291,6 +292,7 @@ def analyze_setup(
         "action": direction,
         "confidence": confidence,
         "confirmations": confirmations,
+        "votes": votes,
         "strategy": strategy,
         "modules": modules,
         "reasons": reasons,

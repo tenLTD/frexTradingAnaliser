@@ -26,6 +26,14 @@ def test_decision_engine_modules_and_prefers_wait():
     assert d["disclaimer"].startswith("Heuristic")
 
 
+def test_module_biases_are_counted_as_votes():
+    make_client()
+    db = next(app.dependency_overrides[get_db]())
+    d = analyze_setup(db, symbol="EURUSD", timeframe="H1", candles=_candles(), spread=0.0001)
+    assert sum(d["votes"].values()) >= 1
+    assert d["confirmations"] == max(d["votes"].values())
+
+
 def test_demo_auto_requires_robot_running():
     r = TestClient(app).post('/api/trading/auto/demo/run-once', json={})
     assert r.status_code == 200
