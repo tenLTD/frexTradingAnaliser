@@ -137,6 +137,28 @@ def _size_volume(ctx: dict[str, Any], equity: float, risk_pct: float, entry: flo
     return round(vol, 6)
 
 
+DEFAULT_SCAN_SYMBOLS = ("EURUSD", "GBPUSD", "USDJPY", "XAUUSD")
+
+
+def run_demo_auto_scan(
+    db: Session,
+    *,
+    symbols: list[str] | tuple[str, ...] = DEFAULT_SCAN_SYMBOLS,
+    timeframe: str = "H1",
+    config=settings,
+) -> dict[str, Any]:
+    results = []
+    for sym in symbols:
+        r = run_demo_auto_once(db, symbol=sym, timeframe=timeframe, config=config)
+        results.append({"symbol": sym.upper(), "action": r.get("action"), "blocked_reasons": r.get("blocked_reasons", []),
+                        "confirmations": ((r.get("decision") or {}).get("confirmations")),
+                        "votes": ((r.get("decision") or {}).get("votes")),
+                        "order_ok": ((r.get("order") or {}).get("ok"))})
+        if r.get("action") == "order_submitted":
+            return {"ok": True, "mode": "demo", "selected": sym.upper(), "results": results, "detail": r}
+    return {"ok": True, "mode": "demo", "selected": None, "results": results, "detail": None}
+
+
 def run_demo_auto_once(
     db: Session,
     *,

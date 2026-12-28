@@ -10,12 +10,13 @@ from app.services.risk_engine import evaluate_trade_risk
 from app.services.paper_broker import place_paper_market_order, close_paper_position
 from app.services.system_state import is_emergency_stop_active
 from app.schemas.trading import PaperOrderCreate, OrderOut, PositionOut, TradeOut
-from app.services.auto_loop import evaluate_auto_decision, run_demo_auto_once
+from app.services.auto_loop import evaluate_auto_decision, run_demo_auto_once, run_demo_auto_scan
 from app.services.decision_engine import analyze_setup
 from app.services.mt5_adapter import mt5_adapter
 from app.services.system_state import get_robot_status, is_emergency_stop_active, set_robot_status
 from app.core.config import settings
 from pydantic import BaseModel
+from typing import Any
 
 router = APIRouter(prefix="/trading", tags=["trading"])
 
@@ -231,3 +232,16 @@ def auto_demo_run_once(payload: AutoRunRequest, db: Session = Depends(get_db)):
     return run_demo_auto_once(
         db, symbol=payload.symbol.upper().strip(), timeframe=payload.timeframe,
     )
+
+
+class AutoScanRequest(BaseModel):
+    symbols: list[str] | None = None
+    timeframe: str = "H1"
+
+
+@router.post("/auto/demo/scan")
+def auto_demo_scan(payload: AutoScanRequest, db: Session = Depends(get_db)):
+    kwargs: dict[str, Any] = {"timeframe": payload.timeframe}
+    if payload.symbols:
+        kwargs["symbols"] = [s.upper().strip() for s in payload.symbols]
+    return run_demo_auto_scan(db, **kwargs)
