@@ -73,6 +73,36 @@ def import_candles(
     return {"ok": True, "imported_from": "mt5_demo", **result}
 
 
+@router.post("/import-cross")
+def import_cross_market(
+    timeframe: str = Query("H1"),
+    count: int = Query(3000, ge=100, le=5000),
+    db: Session = Depends(get_db),
+):
+    ensure_seed_data(db)
+    symbols = ("EURUSD", "GBPUSD", "USDJPY", "USDCHF", "AUDUSD", "DXY", "US30", "US500")
+    status = mt5_adapter.status()
+    source = "mt5_live" if (status.get("account") or {}).get("trade_mode") == "live" else "mt5_demo"
+    out = {}
+    for sym in symbols:
+        if not db.query(Instrument).filter(Instrument.symbol == sym).first():
+            db.add(Instrument(symbol=sym, name=sym, asset_class="index" if sym in {"DXY", "US30", "US500"} else "forex"))
+            db.commit()
+        rates = mt5_adapter.get_rates(sym, timeframe, count)
+        if not rates.get("ok"):
+            out[sym] = {"ok": False, "error": rates.get("error", "unavailable")}
+            continue
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(["timestamp", "open", "high", "low", "close", "volume"])
+        for candle in rates["candles"]:
+            ts = datetime.fromtimestamp(candle["time"], tz=timezone.utc).isoformat()
+            writer.writerow([ts, candle["open"], candle["high"], candle["low"], candle["close"], candle["tick_volume"]])
+        result = import_candles_csv(db, sym, timeframe.upper(), buf.getvalue(), source=source)
+        out[sym] = {"ok": True, **result}
+    return {"ok": True, "timeframe": timeframe.upper(), "source": source, "symbols": out}
+
+
 @router.post("/demo/orders")
 def create_demo_order(payload: MT5DemoOrderCreate, db: Session = Depends(get_db)):
     ensure_seed_data(db)

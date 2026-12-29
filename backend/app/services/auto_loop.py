@@ -12,7 +12,7 @@ from app.database.models import MarketCandle, ModelVersion, Order
 from app.database.session import SessionLocal
 from app.services.audit import log_event
 from app.services.decision_engine import analyze_setup
-from app.services.ml_pipeline import _features_from_window, _predict_proba, has_validated_model
+from app.services.ml_pipeline import latest_features, _predict_proba, has_validated_model
 from app.services.mt5_adapter import mt5_adapter
 from app.services.mt5_reconcile import monitor_mt5, reconcile_mt5_positions
 from app.services.system_state import get_robot_status, is_emergency_stop_active
@@ -39,7 +39,7 @@ def _latest_signal(db: Session, symbol: str, timeframe: str) -> dict[str, Any]:
          "low": float(r.low), "close": float(r.close), "volume": float(r.volume)}
         for r in rows
     ]
-    feats = _features_from_window(candles)
+    feats = latest_features(db, candles, timeframe=timeframe)
     if feats is None:
         return {"ok": False, "error": "Not enough candles for signal"}
     artifact = json.loads(Path(mv.artifact_path).read_text(encoding="utf-8"))

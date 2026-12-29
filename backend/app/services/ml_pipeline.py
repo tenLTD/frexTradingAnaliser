@@ -19,6 +19,8 @@ FEATURE_NAMES = [
     "bb_percent_b", "bb_bandwidth", "vol_ratio",
     "body_atr", "wick_imbalance_atr",
     "h4_trend_atr", "d1_trend_atr", "tf_alignment",
+    "dxy_ret3", "gbpusd_ret3", "usdjpy_ret3",
+    "dxy_divergence", "gbp_divergence", "cross_dispersion",
     "hour_sin", "hour_cos", "dow_sin", "dow_cos",
 ]
 
@@ -49,7 +51,66 @@ def _timestamp_parts(ts: Any) -> tuple[int, int]:
     return (dt.hour, dt.weekday())
 
 
-def _features_from_window(candles: list[dict[str, Any]]) -> list[float] | None:
+CROSS_SYMBOLS = ("DXY", "GBPUSD", "USDJPY", "USDCHF", "AUDUSD")
+
+
+def _ts_key(ts: Any) -> int:
+    if isinstance(ts, (int, float)):
+        return int(float(ts) // 3600)
+    if isinstance(ts, datetime):
+        dt = ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
+        return int(dt.timestamp() // 3600)
+    if isinstance(ts, str):
+        try:
+            dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return int(dt.timestamp() // 3600)
+        except ValueError:
+            return -1
+    return -1
+
+
+def _load_cross_series(db: Session, *, timeframe: str = "H1", limit: int = 5000) -> dict[str, dict[int, float]]:
+    series: dict[str, dict[int, float]] = {}
+    for sym in CROSS_SYMBOLS:
+        rows = (
+            db.query(MarketCandle)
+            .filter(MarketCandle.instrument_symbol == sym, MarketCandle.timeframe == timeframe)
+            .order_by(MarketCandle.timestamp.asc())
+            .limit(limit)
+            .all()
+        )
+        if rows:
+            series[sym] = {_ts_key(r.timestamp): float(r.close) for r in rows}
+    return series
+
+
+def _cross_values(cross: dict[str, dict[int, float]], key: int, target_ret3: float) -> tuple[float, float, float, float, float, float]:
+    def ret3(sym: str) -> float | None:
+        s = cross.get(sym)
+        if not s:
+            return None
+        c0, c3 = s.get(key), s.get(key - 3)
+        if c0 is None or c3 is None or c3 == 0:
+            return None
+        return (c0 - c3) / c3
+
+    d = ret3("DXY")
+    g = ret3("GBPUSD")
+    j = ret3("USDJPY")
+    c = ret3("USDCHF")
+    a = ret3("AUDUSD")
+    vals = [v if v is not None else 0.0 for v in (d, g, j)]
+    div_d = (d - target_ret3) if d is not None else 0.0
+    div_g = (g - target_ret3) if g is not None else 0.0
+    available = [v for v in (d, g, j, c, a) if v is not None]
+    dispersion = (max(available) - min(available)) if available else 0.0
+    return (_clamp(vals[0] * 100), _clamp(vals[1] * 100), _clamp(vals[2] * 100),
+            _clamp(div_d * 100), _clamp(div_g * 100), _clamp(dispersion * 100))
+
+
+def _features_from_window(candles: list[dict[str, Any]], cross: dict[str, dict[int, float]] | None = None) -> list[float] | None:
     n = len(candles)
     if n < 25:
         return None
@@ -124,6 +185,7 @@ def _features_from_window(candles: list[dict[str, Any]]) -> list[float] | None:
     tf_align = _clamp(math.copysign(1.0, h4_trend) * math.copysign(1.0, d1_trend)) if h4_trend and d1_trend else 0.0
     hour, dow = _timestamp_parts(candles[-1].get("timestamp"))
     angle = 2.0 * math.pi
+    cross_vals = _cross_values(cross or {}, _ts_key(candles[-1].get("timestamp")), ret(3)) if cross else (0.0,) * 6
     feats = [
         1.0,
         _clamp(ret(1) / (atr / close)),
@@ -145,6 +207,7 @@ def _features_from_window(candles: list[dict[str, Any]]) -> list[float] | None:
         h4_trend,
         d1_trend,
         tf_align,
+        *cross_vals,
         math.sin(angle * hour / 24.0),
         math.cos(angle * hour / 24.0),
         math.sin(angle * dow / 7.0),
@@ -153,11 +216,16 @@ def _features_from_window(candles: list[dict[str, Any]]) -> list[float] | None:
     return [_clamp(v) for v in feats]
 
 
-def _build_dataset(candles: list[dict[str, Any]], lookback: int = LOOKBACK, horizon: int = HORIZON_BARS):
+def _build_dataset(
+    candles: list[dict[str, Any]],
+    lookback: int = LOOKBACK,
+    horizon: int = HORIZON_BARS,
+    cross: dict[str, dict[int, float]] | None = None,
+):
     X, y, bar_idx = [], [], []
     for i in range(lookback, len(candles) - horizon):
         window = candles[max(0, i - 120): i + 1]
-        feats = _features_from_window(window)
+        feats = _features_from_window(window, cross)
         if feats is None:
             continue
         c0 = float(candles[i]["close"])
@@ -259,7 +327,8 @@ def train_baseline_model(db: Session, *, symbol: str, timeframe: str = "H1", lim
     if len(candles) < 120:
         raise ValueError("Need at least 120 stored candles for baseline training/validation/test split")
 
-    X, y, _ = _build_dataset(candles)
+    cross = _load_cross_series(db, timeframe=timeframe, limit=limit)
+    X, y, _ = _build_dataset(candles, cross=cross)
     if len(X) < 40:
         raise ValueError("Not enough usable feature rows after indicator warmup")
 
@@ -386,7 +455,8 @@ def evaluate_walk_forward(
          "low": float(r.low), "close": float(r.close), "volume": float(r.volume)}
         for r in rows
     ]
-    X, y, _ = _build_dataset(candles, horizon=horizon)
+    cross = _load_cross_series(db, timeframe=timeframe, limit=limit)
+    X, y, _ = _build_dataset(candles, horizon=horizon, cross=cross)
     if len(X) < train_window + test_window:
         raise ValueError("Not enough feature rows for walk-forward evaluation")
     cost_bps = _cost_per_flip_bps(spread_bps, slippage_bps, commission_bps)
@@ -518,6 +588,17 @@ def has_validated_model(db: Session, *, symbol: str = "EURUSD", timeframe: str =
         .first()
     )
     return row is not None
+
+
+def latest_features(
+    db: Session,
+    candles: list[dict[str, Any]],
+    *,
+    timeframe: str = "H1",
+    limit: int = 5000,
+) -> list[float] | None:
+    cross = _load_cross_series(db, timeframe=timeframe, limit=limit)
+    return _features_from_window(candles[max(0, len(candles) - 120):], cross)
 
 
 def self_train_and_promote(
