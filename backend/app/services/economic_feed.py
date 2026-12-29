@@ -134,14 +134,15 @@ def _store_news(db: Session, rows: list[dict[str, Any]], source: str) -> dict[st
     return {"ok": True, "source": source, "imported": imported, "skipped": skipped}
 
 
-def _safe_fetch(db: Session, source: str, url: str, kind: str, headers: dict[str, str] | None = None) -> dict[str, Any]:
+def _safe_fetch(db: Session, source: str, url: str, kind: str, headers: dict[str, str] | None = None, error_hint: str = "") -> dict[str, Any]:
     now = time.monotonic()
     if now - _LAST_SUCCESS.get(source, 0) < _COOLDOWN_SECONDS:
         return {"ok": True, "source": source, "imported": 0, "skipped": 0, "cached": True}
     try:
         data = _get_json(url, headers=headers)
     except httpx.HTTPStatusError as exc:
-        return {"ok": False, "source": source, "error": f"HTTP {exc.response.status_code}", "imported": 0, "skipped": 0}
+        code = exc.response.status_code
+        return {"ok": False, "source": source, "error": f"HTTP {code}" + (f" ({error_hint})" if error_hint else ""), "imported": 0, "skipped": 0}
     except (httpx.RequestError, ValueError, TimeoutError) as exc:
         detail = str(exc).split("&")[0][:180]
         return {"ok": False, "source": source, "error": f"{exc.__class__.__name__}: {detail}", "imported": 0, "skipped": 0}
@@ -157,7 +158,8 @@ def sync_finnhub_calendar(db: Session, api_key: str | None = None) -> dict[str, 
     key = (api_key or settings.finnhub_api_key or "").strip()
     if not key:
         return {"ok": False, "source": "finnhub", "error": "FINNHUB_API_KEY is not configured", "imported": 0, "skipped": 0}
-    return _safe_fetch(db, "finnhub", f"https://finnhub.io/api/v1/calendar/economic?token={urllib.parse.quote(key)}", "events")
+    return _safe_fetch(db, "finnhub", f"https://finnhub.io/api/v1/calendar/economic?token={urllib.parse.quote(key)}", "events",
+                       error_hint="Economic Calendar requires Finnhub Premium; FxTrusts remains active")
 
 
 def sync_finnhub_news(db: Session, api_key: str | None = None) -> dict[str, Any]:
