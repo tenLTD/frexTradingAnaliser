@@ -139,6 +139,48 @@ def reconcile(db: Session = Depends(get_db)):
     return reconcile_mt5_positions(db, positions["positions"])
 
 
+@router.post("/reconcile/adopt")
+def adopt_untracked_demo_positions(db: Session = Depends(get_db)):
+    status = mt5_adapter.status()
+    if not status.get("connected") or (status.get("account") or {}).get("trade_mode") != "demo":
+        raise HTTPException(status_code=400, detail="Requires connected MT5 demo account")
+    positions = mt5_adapter.get_positions()
+    if not positions.get("ok"):
+        return positions
+    reconciliation = reconcile_mt5_positions(db, positions["positions"])
+    adopted = []
+    for p in positions["positions"]:
+        ticket = str(p["ticket"])
+        if ticket not in reconciliation["untracked_in_db"]:
+            continue
+        side = str(p.get("type", "")).upper()
+        if side not in {"BUY", "SELL"}:
+            continue
+        db.add(Order(
+            created_at=datetime.now(timezone.utc),
+            symbol=str(p.get("symbol", "")).upper(),
+            timeframe="H1",
+            side=side,
+            order_type="market",
+            quantity=float(p.get("volume") or 0.0),
+            requested_price=float(p.get("price_open") or 0.0),
+            stop_loss=float(p.get("sl") or 0.0),
+            take_profit=float(p.get("tp") or 0.0),
+            status="filled",
+            mode="demo",
+            broker="mt5_demo",
+            reason=f"ticket={ticket}; adopted_existing_demo_position",
+            idempotency_key=f"adopt-demo:{ticket}",
+            is_simulated=False,
+        ))
+        adopted.append(ticket)
+    if adopted:
+        db.commit()
+        log_event(db, component="mt5", action="demo_positions_adopted",
+                  message="Adopted existing MT5 demo positions into DB", details={"tickets": adopted})
+    return {"ok": True, "adopted": adopted, "reconciliation": reconcile_mt5_positions(db, positions["positions"])}
+
+
 @router.post("/monitor")
 def monitor(db: Session = Depends(get_db)):
     status = mt5_adapter.status()
