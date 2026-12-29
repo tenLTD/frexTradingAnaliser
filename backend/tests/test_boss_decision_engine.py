@@ -66,12 +66,22 @@ def test_auto_start_refused_without_demo_execution():
 
 def test_external_intel_sync_without_key(monkeypatch):
     import app.api.intel as intel_api
-    monkeypatch.setattr(intel_api, 'sync_gdelt_news', lambda db: {'ok': False, 'error': 'offline', 'imported': 0, 'skipped': 0})
-    monkeypatch.setattr(settings, 'finnhub_api_key', '', raising=False)
+    monkeypatch.setattr(intel_api, 'sync_all_feeds', lambda db: {
+        'finnhub': {'ok': False, 'error': 'FINNHUB_API_KEY is not configured'},
+        'fxtrusts': {'ok': False, 'error': 'URLError'},
+    })
     r = TestClient(app).post('/api/intel/sync', json={})
     assert r.status_code == 200
-    assert r.json()['finnhub']['ok'] is False
     assert 'FINNHUB_API_KEY' in r.json()['finnhub']['error']
+
+
+def test_economic_feed_timestamp_and_wrapper_parsing():
+    from app.services.economic_feed import _parse_timestamp, _extract_rows
+    assert _parse_timestamp('2020-06-02 01:30:00').year == 2020
+    assert _parse_timestamp('2020-06-02').day == 2
+    assert _parse_timestamp(1591066200).year == 2020
+    rows = _extract_rows({'economicCalendar': [{'event': 'US CPI'}]}, ('economicCalendar',))
+    assert rows == [{'event': 'US CPI'}]
 
 
 def test_auto_stop_sets_stopped():

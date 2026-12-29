@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -9,63 +10,142 @@ from typing import Any
 from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.database.models import EconomicEvent, NewsItem
+from app.database.session import SessionLocal
 from app.services.audit import log_event
 
 
-def _get_json(url: str, timeout: int = 15) -> Any:
-    req = urllib.request.Request(url, headers={"User-Agent": "frexTradingAnaliser/1.0"})
+def _get_json(url: str, timeout: int = 15, headers: dict[str, str] | None = None) -> Any:
+    req = urllib.request.Request(url, headers={"User-Agent": "frexTradingAnaliser/1.0", **(headers or {})})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+def _parse_timestamp(raw: Any) -> datetime | None:
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, (int, float)):
+        try:
+            val = float(raw)
+            return datetime.fromtimestamp(val / 1000 if val > 1e11 else val, tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
+    text = str(raw).strip()
+    if text.isdigit():
+        return _parse_timestamp(int(text))
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%M:%S%z", "%Y%m%d%H%M%S", "%Y-%m-%d"):
+        try:
+            stamp = datetime.strptime(text[:19] if fmt == "%Y%m%d%H%M%S" else text, fmt)
+            return stamp.replace(tzinfo=stamp.tzinfo or timezone.utc)
+        except ValueError:
+            continue
+    return None
+
+
+def _extract_rows(data: Any, keys: tuple[str, ...]) -> list[dict[str, Any]]:
+    if isinstance(data, list):
+        return [r for r in data if isinstance(r, dict)]
+    if isinstance(data, dict):
+        for key in keys:
+            val = data.get(key)
+            if isinstance(val, list):
+                return [r for r in val if isinstance(r, dict)]
+        if any(k in data for k in ("actual", "estimate", "forecast", "event", "headline", "title")):
+            return [data]
+    return []
+
+
+def _first(row: dict[str, Any], *names: str) -> Any:
+    for name in names:
+        if row.get(name) is not None and row.get(name) != "":
+            return row[name]
+    return None
+
+
+def _store_events(db: Session, rows: list[dict[str, Any]], source: str, field_map: dict[str, tuple[str, ...]] | None = None) -> dict[str, Any]:
+    fm = field_map or {}
+    imported, skipped = 0, 0
+    for row in rows:
+        ts = _parse_timestamp(_first(row, *(fm.get("timestamp") or ("time", "timestamp", "date", "atDate", "published_at"))))
+        title = _first(row, *(fm.get("title") or ("event", "title", "name", "indicator")))
+        country = _first(row, *(fm.get("country") or ("country", "currency")))
+        if not ts or not title or not country:
+            skipped += 1
+            continue
+        title = str(title).strip()
+        country = str(country).strip().upper()
+        if db.query(EconomicEvent).filter(
+            EconomicEvent.source == source, EconomicEvent.country == country,
+            EconomicEvent.title == title, EconomicEvent.timestamp == ts,
+        ).first():
+            skipped += 1
+            continue
+        actual = _first(row, *(fm.get("actual") or ("actual", "value")))
+        forecast = _first(row, *(fm.get("forecast") or ("estimate", "forecast", "consensus")))
+        previous = _first(row, *(fm.get("previous") or ("prev", "previous")))
+        impact = str(_first(row, *(fm.get("impact") or ("impact",)) ) or "unknown").strip().lower()
+        currency = _first(row, *(fm.get("currency") or ("currency", "unit")))
+        db.add(EconomicEvent(
+            source=source, country=country, currency=str(currency).strip() if currency else country,
+            title=title, category="economic", impact=impact, timestamp=ts,
+            actual=str(actual) if actual is not None else None,
+            forecast=str(forecast) if forecast is not None else None,
+            previous=str(previous) if previous is not None else None,
+        ))
+        imported += 1
+    db.commit()
+    log_event(db, component="economic_feed", action="events_synced", message="Economic events synced",
+              details={"source": source, "imported": imported, "skipped": skipped})
+    return {"ok": True, "source": source, "imported": imported, "skipped": skipped}
+
+
+def _store_news(db: Session, rows: list[dict[str, Any]], source: str) -> dict[str, Any]:
+    imported, skipped = 0, 0
+    for row in rows:
+        headline = _first(row, "headline", "title")
+        url = _first(row, "url", "link")
+        published = _parse_timestamp(_first(row, "datetime", "published_at", "publishedAt", "seendate", "atDate", "time"))
+        if not headline or not url or not published:
+            skipped += 1
+            continue
+        headline = str(headline).strip()
+        if db.query(NewsItem).filter(NewsItem.source == source, NewsItem.headline == headline).first():
+            skipped += 1
+            continue
+        db.add(NewsItem(
+            source=source, headline=headline, url=str(url),
+            published_at=published, sentiment="unknown",
+            summary=str(_first(row, "summary", "description") or "")[:500] or None,
+        ))
+        imported += 1
+    db.commit()
+    log_event(db, component="economic_feed", action="news_synced", message="News headlines synced",
+              details={"source": source, "imported": imported, "skipped": skipped})
+    return {"ok": True, "source": source, "imported": imported, "skipped": skipped}
+
+
+def _safe_fetch(db: Session, source: str, url: str, kind: str, headers: dict[str, str] | None = None) -> dict[str, Any]:
+    try:
+        data = _get_json(url, headers=headers)
+    except (urllib.error.URLError, ValueError, TimeoutError) as exc:
+        return {"ok": False, "source": source, "error": f"{exc.__class__.__name__}", "imported": 0, "skipped": 0}
+    if isinstance(data, dict) and data.get("error"):
+        return {"ok": False, "source": source, "error": str(data["error"]), "imported": 0, "skipped": 0}
+    rows = _extract_rows(data, ("economicCalendar", "data", "events", "articles", "results", "items"))
+    return _store_events(db, rows, source) if kind == "events" else _store_news(db, rows, source)
 
 
 def sync_finnhub_calendar(db: Session, api_key: str | None = None) -> dict[str, Any]:
     key = (api_key or settings.finnhub_api_key or "").strip()
     if not key:
-        return {"ok": False, "error": "FINNHUB_API_KEY is not configured", "imported": 0, "skipped": 0}
-    now = datetime.now(timezone.utc)
-    params = urllib.parse.urlencode({
-        "from": (now.replace(hour=0, minute=0, second=0, microsecond=0)).strftime("%Y-%m-%d"),
-        "to": (now.replace(hour=0, minute=0, second=0, microsecond=0)).strftime("%Y-%m-%d"),
-        "token": key,
-    })
-    try:
-        data = _get_json(f"https://finnhub.io/api/v1/calendar/economic?{params}")
-    except (urllib.error.URLError, ValueError, TimeoutError) as exc:
-        return {"ok": False, "error": f"Finnhub request failed: {exc.__class__.__name__}", "imported": 0, "skipped": 0}
-    if isinstance(data, dict):
-        return {"ok": False, "error": str(data.get("error") or "Finnhub rejected request"), "imported": 0, "skipped": 0}
-    imported, skipped = 0, 0
-    for item in data:
-        if not isinstance(item, dict):
-            continue
-        ts = item.get("time")
-        title = str(item.get("event") or "").strip()
-        country = str(item.get("country") or "").strip()
-        if not ts or not title or not country:
-            skipped += 1
-            continue
-        stamp = datetime.fromtimestamp(int(ts), tz=timezone.utc)
-        source = "finnhub"
-        if db.query(EconomicEvent).filter(
-            EconomicEvent.source == source, EconomicEvent.country == country,
-            EconomicEvent.title == title, EconomicEvent.timestamp == stamp,
-        ).first():
-            skipped += 1
-            continue
-        db.add(EconomicEvent(
-            source=source, country=country, currency=str(item.get("currency") or "").strip() or None,
-            title=title, category="economic",
-            impact=str(item.get("impact") or "unknown").strip().lower(),
-            timestamp=stamp,
-            actual=str(item["actual"]) if item.get("actual") is not None else None,
-            forecast=str(item["forecast"]) if item.get("forecast") is not None else None,
-            previous=str(item["previous"]) if item.get("previous") is not None else None,
-        ))
-        imported += 1
-    db.commit()
-    log_event(db, component="economic_feed", action="finnhub_sync", message="Economic calendar synced",
-              details={"imported": imported, "skipped": skipped})
-    return {"ok": True, "source": "finnhub", "imported": imported, "skipped": skipped}
+        return {"ok": False, "source": "finnhub", "error": "FINNHUB_API_KEY is not configured", "imported": 0, "skipped": 0}
+    return _safe_fetch(db, "finnhub", f"https://finnhub.io/api/v1/calendar/economic?token={urllib.parse.quote(key)}", "events")
+
+
+def sync_finnhub_news(db: Session, api_key: str | None = None) -> dict[str, Any]:
+    key = (api_key or settings.finnhub_api_key or "").strip()
+    if not key:
+        return {"ok": False, "source": "finnhub_news", "error": "FINNHUB_API_KEY is not configured", "imported": 0, "skipped": 0}
+    return _safe_fetch(db, "finnhub_news", f"https://finnhub.io/api/v1/news?category=forex&token={urllib.parse.quote(key)}", "news")
 
 
 def sync_gdelt_news(db: Session) -> dict[str, Any]:
@@ -73,35 +153,64 @@ def sync_gdelt_news(db: Session) -> dict[str, Any]:
         "query": "(forex OR \"central bank\" OR inflation OR NFP OR CPI) sourcelang:eng",
         "mode": "artlist", "format": "json", "maxrecords": 20, "timespan": "6h",
     })
-    try:
-        data = _get_json(f"https://api.gdeltproject.org/api/v2/doc/doc?{params}")
-    except (urllib.error.URLError, ValueError, TimeoutError) as exc:
-        return {"ok": False, "error": f"GDELT request failed: {exc.__class__.__name__}", "imported": 0, "skipped": 0}
-    articles = (data or {}).get("articles") or []
-    imported, skipped = 0, 0
-    for a in articles:
-        headline = str(a.get("title") or "").strip()
-        url = str(a.get("url") or "").strip()
-        stamp_raw = str(a.get("seendate") or "")
-        if not headline or not url or len(stamp_raw) < 14:
-            skipped += 1
-            continue
+    return _safe_fetch(db, "gdelt", f"https://api.gdeltproject.org/api/v2/doc/doc?{params}", "news")
+
+
+def sync_fxtrusts_calendar(db: Session) -> dict[str, Any]:
+    return _safe_fetch(db, "fxtrusts", settings.fxtrusts_calendar_url, "events")
+
+
+def sync_configured_feeds(db: Session) -> dict[str, Any]:
+    targets = (
+        ("fxtrusts_news", settings.fxtrusts_news_url, "news"),
+        ("fxmacrodata", settings.fxmacrodata_url, "events"),
+        ("waypointquant", settings.waypointquant_url, "events"),
+        ("ecb", settings.ecb_data_url, "events"),
+        ("fxcal", settings.fxcal_url, "events"),
+    )
+    return {name: _safe_fetch(db, name, url, kind) for name, url, kind in targets if url.strip()}
+
+
+def sync_all_feeds(db: Session) -> dict[str, Any]:
+    return {
+        "finnhub": sync_finnhub_calendar(db),
+        "finnhub_news": sync_finnhub_news(db),
+        "fxtrusts": sync_fxtrusts_calendar(db),
+        "gdelt": sync_gdelt_news(db),
+        "configured": sync_configured_feeds(db),
+        "disclaimer": "External feeds are optional. API keys stay in VPS .env only; no guaranteed profits.",
+    }
+
+
+_FEED_STOP = threading.Event()
+_FEED_THREAD: threading.Thread | None = None
+
+
+def _feed_worker(interval: int) -> None:
+    while not _FEED_STOP.wait(max(60, interval)):
         try:
-            published = datetime.strptime(stamp_raw[:14], "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc)
-        except ValueError:
-            skipped += 1
-            continue
-        source = "gdelt"
-        if db.query(NewsItem).filter(NewsItem.source == source, NewsItem.headline == headline).first():
-            skipped += 1
-            continue
-        db.add(NewsItem(
-            source=source, headline=headline, url=url,
-            published_at=published, sentiment="unknown",
-            summary=str(a.get("domain") or "") or None,
-        ))
-        imported += 1
-    db.commit()
-    log_event(db, component="economic_feed", action="gdelt_sync", message="News headlines synced",
-              details={"imported": imported, "skipped": skipped})
-    return {"ok": True, "source": "gdelt", "imported": imported, "skipped": skipped}
+            db = SessionLocal()
+            try:
+                sync_all_feeds(db)
+            finally:
+                db.close()
+        except Exception:
+            pass
+
+
+def start_economic_sync_loop() -> None:
+    global _FEED_THREAD
+    if _FEED_THREAD is not None and _FEED_THREAD.is_alive():
+        return
+    _FEED_STOP.clear()
+    _FEED_THREAD = threading.Thread(
+        target=_feed_worker, args=(settings.economic_sync_interval_seconds,),
+        name="frex-economic-feed", daemon=True,
+    )
+    _FEED_THREAD.start()
+
+
+def stop_economic_sync_loop() -> None:
+    global _FEED_THREAD
+    _FEED_STOP.set()
+    _FEED_THREAD = None

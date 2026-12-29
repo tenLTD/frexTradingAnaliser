@@ -45,6 +45,12 @@ class Settings(BaseSettings):
     live_min_confirmations: int = 3
     demo_loop_interval_seconds: int = 60
     finnhub_api_key: str = ""
+    fxtrusts_calendar_url: str = "https://fxtrusts.com/api/v1/economic-calendar?limit=50"
+    fxtrusts_news_url: str = ""
+    fxmacrodata_url: str = ""
+    waypointquant_url: str = ""
+    ecb_data_url: str = ""
+    fxcal_url: str = ""
     economic_sync_interval_seconds: int = 1800
 
     dashboard_username: str | None = None

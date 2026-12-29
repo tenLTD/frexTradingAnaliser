@@ -26,6 +26,7 @@ from app.api.mt5 import router as mt5_router
 
 from app.services.data_sources import ensure_seed_data
 from app.services.auto_loop import start_demo_loop, stop_demo_loop
+from app.services.economic_feed import start_economic_sync_loop, stop_economic_sync_loop
 from app.services.system_state import get_robot_status
 
 WEB_DIR = Path(__file__).resolve().parents[1] / "web"
@@ -77,10 +78,12 @@ def create_app() -> FastAPI:
                 start_demo_loop()
         finally:
             db.close()
+        start_economic_sync_loop()
 
     @app.on_event("shutdown")
     def on_shutdown() -> None:
         stop_demo_loop()
+        stop_economic_sync_loop()
 
     app.include_router(system_router, prefix="/api")
     app.include_router(auth_router, prefix="/api")

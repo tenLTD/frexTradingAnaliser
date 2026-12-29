@@ -220,7 +220,15 @@ def _fundamental(db: Session) -> dict[str, Any]:
         .all()
     )
     if recent_high:
-        near = [e for e in recent_high if e.timestamp and abs((e.timestamp - now).total_seconds()) <= 3600]
+        near = []
+        for e in recent_high:
+            if not e.timestamp:
+                continue
+            stamp = e.timestamp
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=timezone.utc)
+            if abs((stamp - now).total_seconds()) <= 3600:
+                near.append(e)
         if near:
             return {"status": "restricted", "bias": "neutral", "reason": "High-impact economic event within 1h"}
     news = db.query(NewsItem).order_by(NewsItem.published_at.desc()).limit(5).all()
