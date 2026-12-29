@@ -31,7 +31,7 @@ class MT5Adapter:
         return self._initialized
 
     def _ensure_connected(self) -> dict[str, Any] | None:
-        if self._initialized or not self.config.mt5_enabled or self.config.trading_mode == "live":
+        if self._initialized or not self.config.mt5_enabled:
             return None
         result = self.connect()
         return None if result.get("ok") is True else result
@@ -49,8 +49,8 @@ class MT5Adapter:
         return kwargs
 
     def connect(self) -> dict[str, Any]:
-        if self.config.trading_mode == "live":
-            return {"ok": False, "error": "Live mode is disabled in this phase"}
+        if not self.config.mt5_enabled:
+            return {"ok": False, "error": "MT5_ENABLED is false"}
         mt5 = _mt5_module()
         if mt5 is None:
             return {"ok": False, "error": "MetaTrader5 Python package is not installed on this server"}
