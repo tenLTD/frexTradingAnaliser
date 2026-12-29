@@ -301,7 +301,7 @@ LOOP_TIMEFRAMES = ("H1", "H4", "D1", "M15")
 
 
 def _demo_loop_worker(interval: int) -> None:
-    while not _LOOP_STOP.wait(max(5, interval)):
+    while not _LOOP_STOP.is_set():
         try:
             db = SessionLocal()
             try:
@@ -316,6 +316,7 @@ def _demo_loop_worker(interval: int) -> None:
         except Exception as exc:
             _LOOP_LAST_RUN["at"] = datetime.now(timezone.utc).isoformat()
             _LOOP_LAST_RUN["error"] = exc.__class__.__name__
+        _LOOP_STOP.wait(max(5, interval))
 
 
 def start_demo_loop(config=settings) -> dict[str, Any]:

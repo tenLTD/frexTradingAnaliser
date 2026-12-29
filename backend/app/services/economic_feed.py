@@ -129,7 +129,9 @@ def _safe_fetch(db: Session, source: str, url: str, kind: str, headers: dict[str
     except urllib.error.HTTPError as exc:
         return {"ok": False, "source": source, "error": f"HTTP {exc.code}", "imported": 0, "skipped": 0}
     except (urllib.error.URLError, ValueError, TimeoutError) as exc:
-        return {"ok": False, "source": source, "error": f"{exc.__class__.__name__}", "imported": 0, "skipped": 0}
+        reason = getattr(exc, "reason", None)
+        detail = str(reason).split("&")[0] if reason else exc.__class__.__name__
+        return {"ok": False, "source": source, "error": f"{exc.__class__.__name__}: {detail}", "imported": 0, "skipped": 0}
     if isinstance(data, dict) and data.get("error"):
         return {"ok": False, "source": source, "error": str(data["error"]), "imported": 0, "skipped": 0}
     rows = _extract_rows(data, ("economicCalendar", "data", "events", "articles", "results", "items"))
@@ -189,7 +191,7 @@ _FEED_THREAD: threading.Thread | None = None
 
 
 def _feed_worker(interval: int) -> None:
-    while not _FEED_STOP.wait(max(60, interval)):
+    while not _FEED_STOP.is_set():
         try:
             db = SessionLocal()
             try:
@@ -198,6 +200,7 @@ def _feed_worker(interval: int) -> None:
                 db.close()
         except Exception:
             pass
+        _FEED_STOP.wait(max(60, interval))
 
 
 def start_economic_sync_loop() -> None:
