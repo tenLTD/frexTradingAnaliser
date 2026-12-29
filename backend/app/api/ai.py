@@ -4,7 +4,10 @@ from pydantic import BaseModel, Field
 from app.database.session import get_db
 from app.database.models import Instrument
 from app.services.data_sources import ensure_seed_data
-from app.services.ml_pipeline import train_baseline_model, list_model_versions, validate_baseline_model, evaluate_walk_forward, research_horizons
+from app.services.ml_pipeline import (train_baseline_model, list_model_versions,
+                                      validate_baseline_model, evaluate_walk_forward,
+                                      research_horizons, self_train_and_promote,
+                                      start_self_train_loop, stop_self_train_loop, self_train_status)
 
 
 router = APIRouter(prefix="/ai", tags=["ai"])
@@ -72,6 +75,19 @@ def research(payload: WalkForwardRequest, db: Session = Depends(get_db)):
     if not db.query(Instrument).filter(Instrument.symbol == sym).first():
         raise HTTPException(status_code=404, detail="Instrument not found")
     return research_horizons(db, symbol=sym, timeframe=payload.timeframe, limit=payload.limit)
+
+
+@router.post("/self-train")
+def self_train(payload: TrainRequest, db: Session = Depends(get_db)):
+    ensure_seed_data(db)
+    return self_train_and_promote(
+        db, symbol=payload.symbol.upper().strip(), timeframe=payload.timeframe, limit=payload.limit,
+    )
+
+
+@router.get("/self-train/status")
+def self_train_state():
+    return self_train_status()
 
 
 @router.get("/models")

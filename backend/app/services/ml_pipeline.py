@@ -1,10 +1,11 @@
 ﻿from __future__ import annotations
-import json, math
+import json, math, threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from sqlalchemy.orm import Session
-from app.database.models import MarketCandle, ModelVersion
+from app.database.models import MarketCandle, ModelVersion, Order
+from app.database.session import SessionLocal
 
 
 HORIZON_BARS = 3
@@ -517,6 +518,97 @@ def has_validated_model(db: Session, *, symbol: str = "EURUSD", timeframe: str =
         .first()
     )
     return row is not None
+
+
+def self_train_and_promote(
+    db: Session,
+    *,
+    symbol: str = "EURUSD",
+    timeframe: str = "H1",
+    limit: int = 5000,
+    min_new_trades: int = 20,
+) -> dict[str, Any]:
+    last = db.query(ModelVersion).order_by(ModelVersion.created_at.desc()).first()
+    since = last.created_at if last else None
+    trades_since = (
+        db.query(Order)
+        .filter(Order.mode.in_(["demo", "live"]), Order.status == "filled", Order.created_at > since)
+        .count()
+        if since else 0
+    )
+    if since and trades_since < min_new_trades:
+        return {
+            "ok": True, "trained": False, "promoted": False,
+            "reason": f"waiting_for_more_trades ({trades_since}/{min_new_trades})",
+            "trades_since_last_training": trades_since,
+            "disclaimer": "No automatic promotion without strict out-of-sample validation.",
+        }
+    trained = train_baseline_model(db, symbol=symbol, timeframe=timeframe, limit=limit)
+    validated = validate_baseline_model(db, trained["model_version_id"])
+    return {
+        "ok": True,
+        "trained": True,
+        "promoted": bool(validated.get("passed")),
+        "model_version_id": trained["model_version_id"],
+        "trades_since_last_training": trades_since,
+        "metrics": trained.get("metrics"),
+        "checks": validated.get("checks"),
+        "walk_forward": validated.get("walk_forward"),
+        "disclaimer": "Continual research retraining only. A new version is promoted only if it passes strict out-of-sample and cost-aware walk-forward checks; risk limits never change.",
+    }
+
+
+_TRAIN_LOCK = threading.Lock()
+_TRAIN_STOP = threading.Event()
+_TRAIN_THREAD: threading.Thread | None = None
+_TRAIN_LAST: dict[str, Any] = {"at": None, "result": None, "error": None}
+SELF_TRAIN_INTERVAL_SECONDS = 3600
+
+
+def _self_train_worker(interval: int) -> None:
+    _TRAIN_STOP.wait(60)
+    while not _TRAIN_STOP.is_set():
+        try:
+            db = SessionLocal()
+            try:
+                result = self_train_and_promote(db)
+                _TRAIN_LAST["at"] = datetime.now(timezone.utc).isoformat()
+                _TRAIN_LAST["result"] = result
+                _TRAIN_LAST["error"] = None
+            finally:
+                db.close()
+        except Exception as exc:
+            _TRAIN_LAST["at"] = datetime.now(timezone.utc).isoformat()
+            _TRAIN_LAST["error"] = exc.__class__.__name__
+        _TRAIN_STOP.wait(interval)
+
+
+def start_self_train_loop() -> dict[str, Any]:
+    global _TRAIN_THREAD
+    with _TRAIN_LOCK:
+        if _TRAIN_THREAD is not None and _TRAIN_THREAD.is_alive():
+            return {"ok": True, "running": True, "interval_seconds": SELF_TRAIN_INTERVAL_SECONDS}
+        _TRAIN_STOP.clear()
+        _TRAIN_THREAD = threading.Thread(
+            target=_self_train_worker, args=(SELF_TRAIN_INTERVAL_SECONDS,),
+            name="frex-self-train-loop", daemon=True,
+        )
+        _TRAIN_THREAD.start()
+        return {"ok": True, "running": True, "interval_seconds": SELF_TRAIN_INTERVAL_SECONDS}
+
+
+def stop_self_train_loop() -> dict[str, Any]:
+    global _TRAIN_THREAD
+    with _TRAIN_LOCK:
+        _TRAIN_STOP.set()
+        _TRAIN_THREAD = None
+        return {"ok": True, "running": False}
+
+
+def self_train_status() -> dict[str, Any]:
+    thread = _TRAIN_THREAD
+    return {"ok": True, "running": bool(thread is not None and thread.is_alive()),
+            "interval_seconds": SELF_TRAIN_INTERVAL_SECONDS, "last_run": _TRAIN_LAST}
 
 
 def list_model_versions(db: Session) -> list[dict[str, Any]]:
