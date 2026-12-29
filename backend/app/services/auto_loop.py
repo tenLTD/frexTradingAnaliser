@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import json
 import math
+import threading
 from datetime import datetime, time, timezone
 from pathlib import Path
 from typing import Any
 from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.database.models import MarketCandle, ModelVersion, Order
+from app.database.session import SessionLocal
 from app.services.audit import log_event
 from app.services.decision_engine import analyze_setup
 from app.services.ml_pipeline import _features_from_window, _predict_proba, has_validated_model
@@ -289,3 +291,58 @@ def run_demo_auto_once(
               details={"action": decision["action"], "confidence": decision["confidence"],
                        "strategy": decision["strategy"], "order_ok": bool(order.get("ok"))})
     return result
+
+
+_LOOP_LOCK = threading.Lock()
+_LOOP_STOP = threading.Event()
+_LOOP_THREAD: threading.Thread | None = None
+_LOOP_LAST_RUN: dict[str, Any] = {"at": None, "selected": None, "error": None}
+LOOP_TIMEFRAMES = ("H1", "H4", "D1", "M15")
+
+
+def _demo_loop_worker(interval: int) -> None:
+    while not _LOOP_STOP.wait(max(5, interval)):
+        try:
+            db = SessionLocal()
+            try:
+                if get_robot_status(db) != "Running" or is_emergency_stop_active(db):
+                    continue
+                scan = run_demo_auto_scan(db, timeframes=LOOP_TIMEFRAMES)
+                _LOOP_LAST_RUN["at"] = datetime.now(timezone.utc).isoformat()
+                _LOOP_LAST_RUN["selected"] = scan.get("selected")
+                _LOOP_LAST_RUN["error"] = None
+            finally:
+                db.close()
+        except Exception as exc:
+            _LOOP_LAST_RUN["at"] = datetime.now(timezone.utc).isoformat()
+            _LOOP_LAST_RUN["error"] = exc.__class__.__name__
+
+
+def start_demo_loop(config=settings) -> dict[str, Any]:
+    global _LOOP_THREAD
+    if config.trading_mode != "demo" or config.live_trading_enabled or not config.mt5_allow_execution:
+        return {"ok": False, "error": "Demo loop requires TRADING_MODE=demo, LIVE_TRADING_ENABLED=false and MT5_ALLOW_EXECUTION=true"}
+    with _LOOP_LOCK:
+        if _LOOP_THREAD is not None and _LOOP_THREAD.is_alive():
+            return {"ok": True, "running": True, "interval_seconds": config.demo_loop_interval_seconds}
+        _LOOP_STOP.clear()
+        _LOOP_THREAD = threading.Thread(
+            target=_demo_loop_worker, args=(config.demo_loop_interval_seconds,),
+            name="frex-demo-auto-loop", daemon=True,
+        )
+        _LOOP_THREAD.start()
+        return {"ok": True, "running": True, "interval_seconds": config.demo_loop_interval_seconds}
+
+
+def stop_demo_loop() -> dict[str, Any]:
+    global _LOOP_THREAD
+    with _LOOP_LOCK:
+        _LOOP_STOP.set()
+        _LOOP_THREAD = None
+        return {"ok": True, "running": False}
+
+
+def demo_loop_status() -> dict[str, Any]:
+    thread = _LOOP_THREAD
+    return {"ok": True, "running": bool(thread is not None and thread.is_alive()),
+            "interval_seconds": settings.demo_loop_interval_seconds, "last_run": _LOOP_LAST_RUN}

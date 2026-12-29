@@ -43,6 +43,9 @@ class Settings(BaseSettings):
     live_max_notional_usd: float = 2000.0
     demo_min_confirmations: int = 2
     live_min_confirmations: int = 3
+    demo_loop_interval_seconds: int = 60
+    finnhub_api_key: str = ""
+    economic_sync_interval_seconds: int = 1800
 
     dashboard_username: str | None = None
     dashboard_password: str | None = Field(default=None, repr=False)

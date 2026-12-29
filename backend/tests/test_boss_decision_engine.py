@@ -49,3 +49,35 @@ def test_robot_cannot_run_in_live_mode(monkeypatch):
     r = TestClient(app).post('/api/trading/auto/status', json={'status': 'Running'})
     assert r.status_code == 200
     assert r.json()['ok'] is False
+
+
+def test_auto_start_refused_without_demo_execution():
+    c = TestClient(app)
+    monkeypatch_val = settings.mt5_allow_execution
+    settings.mt5_allow_execution = False
+    try:
+        r = c.post('/api/trading/auto/start', json={})
+        assert r.status_code == 200
+        assert r.json()['ok'] is False
+        assert c.get('/api/trading/auto/loop').json()['running'] is False
+    finally:
+        settings.mt5_allow_execution = monkeypatch_val
+
+
+def test_external_intel_sync_without_key(monkeypatch):
+    import app.api.intel as intel_api
+    monkeypatch.setattr(intel_api, 'sync_gdelt_news', lambda db: {'ok': False, 'error': 'offline', 'imported': 0, 'skipped': 0})
+    monkeypatch.setattr(settings, 'finnhub_api_key', '', raising=False)
+    r = TestClient(app).post('/api/intel/sync', json={})
+    assert r.status_code == 200
+    assert r.json()['finnhub']['ok'] is False
+    assert 'FINNHUB_API_KEY' in r.json()['finnhub']['error']
+
+
+def test_auto_stop_sets_stopped():
+    c = TestClient(app)
+    r = c.post('/api/trading/auto/stop', json={})
+    assert r.status_code == 200
+    assert r.json()['ok'] is True
+    assert r.json()['status'] == 'Stopped'
+    assert r.json()['loop']['running'] is False

@@ -10,7 +10,8 @@ from app.services.risk_engine import evaluate_trade_risk
 from app.services.paper_broker import place_paper_market_order, close_paper_position
 from app.services.system_state import is_emergency_stop_active
 from app.schemas.trading import PaperOrderCreate, OrderOut, PositionOut, TradeOut
-from app.services.auto_loop import evaluate_auto_decision, run_demo_auto_once, run_demo_auto_scan
+from app.services.auto_loop import (evaluate_auto_decision, run_demo_auto_once, run_demo_auto_scan,
+                                    start_demo_loop, stop_demo_loop, demo_loop_status)
 from app.services.decision_engine import analyze_setup
 from app.services.mt5_adapter import mt5_adapter
 from app.services.system_state import get_robot_status, is_emergency_stop_active, set_robot_status
@@ -205,7 +206,34 @@ def auto_status_set(payload: RobotStatusRequest, db: Session = Depends(get_db)):
         settings.trading_mode != "demo" or settings.live_trading_enabled
     ):
         return {"ok": False, "error": "Robot can only run in DEMO mode with LIVE_TRADING_ENABLED=false"}
-    return {"ok": True, **set_robot_status(db, payload.status)}
+    result = set_robot_status(db, payload.status)
+    if result["status"] == "Running":
+        result["loop"] = start_demo_loop()
+    else:
+        result["loop"] = stop_demo_loop()
+    return {"ok": True, **result}
+
+
+@router.post("/auto/start")
+def auto_start(db: Session = Depends(get_db)):
+    status = set_robot_status(db, "Running")
+    loop = start_demo_loop()
+    if not loop.get("ok"):
+        set_robot_status(db, "Stopped")
+        return loop
+    return {"ok": True, **status, "loop": loop}
+
+
+@router.post("/auto/stop")
+def auto_stop(db: Session = Depends(get_db)):
+    loop = stop_demo_loop()
+    status = set_robot_status(db, "Stopped")
+    return {"ok": True, **status, "loop": loop}
+
+
+@router.get("/auto/loop")
+def auto_loop_get():
+    return demo_loop_status()
 
 
 @router.get("/auto/decision")

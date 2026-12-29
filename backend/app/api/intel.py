@@ -7,6 +7,7 @@ from app.services.audit import log_event
 from app.services.event_impact import analyze_event, relevance_for_instrument
 from app.services.instrument_context import resolve_instrument_context
 from app.services.data_sources import ensure_seed_data
+from app.services.economic_feed import sync_finnhub_calendar, sync_gdelt_news
 
 router = APIRouter(prefix="/intel", tags=["intelligence"])
 
@@ -29,6 +30,14 @@ def ingest_news(payload: NewsItemIn, db: Session = Depends(get_db)):
     db.refresh(row)
     log_event(db, component="intelligence", action="news_ingested", message="News item ingested", details={"id": row.id, "source": row.source})
     return row
+
+
+@router.post("/sync")
+def sync_external_intel(db: Session = Depends(get_db)):
+    finnhub = sync_finnhub_calendar(db)
+    gdelt = sync_gdelt_news(db)
+    return {"ok": True, "finnhub": finnhub, "gdelt": gdelt,
+            "disclaimer": "External feeds are optional. Credentials stay in VPS .env only."}
 
 
 @router.get("/overview")
