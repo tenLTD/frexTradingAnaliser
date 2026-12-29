@@ -1,12 +1,24 @@
 ﻿from __future__ import annotations
-import json, math, os
-from dataclasses import dataclass
+import json, math
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from sqlalchemy.orm import Session
 from app.database.models import MarketCandle, ModelVersion
-from app.services.technical_analysis import compute_indicators
+
+
+HORIZON_BARS = 3
+MIN_EDGE = 0.03
+LOOKBACK = 60
+FEATURE_NAMES = [
+    "bias",
+    "ret_1_atr", "ret_3_atr", "ret_5_atr", "ret_10_atr", "ret_20_atr",
+    "close_vs_sma20_atr", "close_vs_sma50_atr", "sma20_vs_sma50_atr",
+    "rsi14_norm", "rsi14_slope", "macd_hist_atr",
+    "bb_percent_b", "bb_bandwidth", "vol_ratio",
+    "body_atr", "wick_imbalance_atr",
+    "hour_sin", "hour_cos", "dow_sin", "dow_cos",
+]
 
 
 def _sigmoid(z: float) -> float:
@@ -14,67 +26,184 @@ def _sigmoid(z: float) -> float:
     return 1.0 / (1.0 + math.exp(-z))
 
 
+def _clamp(x: float, lo: float = -5.0, hi: float = 5.0) -> float:
+    return max(lo, min(hi, x))
+
+
+def _timestamp_parts(ts: Any) -> tuple[int, int]:
+    if isinstance(ts, (int, float)):
+        dt = datetime.fromtimestamp(float(ts), tz=timezone.utc)
+    elif isinstance(ts, datetime):
+        dt = ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
+    elif isinstance(ts, str):
+        try:
+            dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+        except ValueError:
+            return (0, 0)
+    else:
+        return (0, 0)
+    return (dt.hour, dt.weekday())
+
+
 def _features_from_window(candles: list[dict[str, Any]]) -> list[float] | None:
-    t = compute_indicators(candles)
-    if t.get("status") != "ok":
+    n = len(candles)
+    if n < 25:
         return None
-    ind = t.get("indicators") or {}
-    close = t.get("latest_close")
-    if close is None:
+    closes: list[float] = []
+    highs: list[float] = []
+    lows: list[float] = []
+    for c in candles:
+        try:
+            closes.append(float(c["close"]))
+            highs.append(float(c["high"]))
+            lows.append(float(c["low"]))
+        except (KeyError, TypeError, ValueError):
+            return None
+    close = closes[-1]
+    if close <= 0:
         return None
-    sma20 = ind.get("sma_20") or close
-    sma50 = ind.get("sma_50") or close
-    ema20 = ind.get("ema_20") or close
-    rsi = (ind.get("rsi_14") or 50.0) / 100.0
-    macd = ind.get("macd") or 0.0
-    macd_hist = ind.get("macd_hist") or 0.0
-    atr_pct = (ind.get("atr_pct") or 0.0) / 100.0
-    return [
-        1.0,
-        (close - sma20) / close,
-        (close - sma50) / close,
-        (close - ema20) / close,
-        rsi - 0.5,
-        math.tanh(macd / close * 1000) if close else 0.0,
-        math.tanh(macd_hist / close * 1000) if close else 0.0,
-        atr_pct,
+    trs = [
+        max(highs[k] - lows[k], abs(highs[k] - closes[k - 1]), abs(lows[k] - closes[k - 1]))
+        for k in range(1, n)
     ]
+    if len(trs) < 14:
+        return None
+    atr = sum(trs[-14:]) / 14.0
+    atr_long = sum(trs[-50:]) / min(len(trs), 50) if len(trs) >= 20 else atr
+    if atr <= 0:
+        atr = max(close * 0.0001, 1e-9)
+    if atr_long <= 0:
+        atr_long = atr
+
+    def ret(period: int) -> float:
+        if len(closes) <= period:
+            return 0.0
+        return (close - closes[-1 - period]) / closes[-1 - period]
+
+    sma20 = sum(closes[-20:]) / min(len(closes), 20)
+    sma50 = sum(closes[-50:]) / min(len(closes), 50)
+    gains, losses = [], []
+    for k in range(max(1, n - 14), n):
+        d = closes[k] - closes[k - 1]
+        gains.append(max(d, 0.0))
+        losses.append(max(-d, 0.0))
+    avg_gain = sum(gains) / len(gains)
+    avg_loss = sum(losses) / len(losses)
+    rsi = 100.0 - (100.0 / (1.0 + avg_gain / avg_loss)) if avg_loss > 0 else 100.0
+    if len(closes) > 17:
+        g3, l3 = [], []
+        for k in range(n - 3, n):
+            d = closes[k] - closes[k - 1]
+            g3.append(max(d, 0.0))
+            l3.append(max(-d, 0.0))
+        ag3, al3 = sum(g3) / 3.0, sum(l3) / 3.0
+        rsi3 = 100.0 - (100.0 / (1.0 + ag3 / al3)) if al3 > 0 else 100.0
+    else:
+        rsi3 = rsi
+    ema12 = closes[-1]
+    ema26 = closes[-1]
+    for c in closes[-50:]:
+        ema12 = c * (2 / 13) + ema12 * (11 / 13)
+        ema26 = c * (2 / 27) + ema26 * (25 / 27)
+    macd_hist = (ema12 - ema26) / atr
+    bb_std = math.sqrt(sum((x - sma20) ** 2 for x in closes[-20:]) / min(len(closes), 20))
+    bb_pb = (close - sma20) / (2 * bb_std) if bb_std > 0 else 0.0
+    bb_bw = (4 * bb_std) / close
+    body = (close - float(candles[-1]["open"])) / atr
+    wick = ((highs[-1] - max(close, float(candles[-1]["open"]))) -
+            (min(close, float(candles[-1]["open"])) - lows[-1])) / atr
+    hour, dow = _timestamp_parts(candles[-1].get("timestamp"))
+    angle = 2.0 * math.pi
+    feats = [
+        1.0,
+        _clamp(ret(1) / (atr / close)),
+        _clamp(ret(3) / (atr / close)),
+        _clamp(ret(5) / (atr / close)),
+        _clamp(ret(10) / (atr / close)),
+        _clamp(ret(20) / (atr / close)),
+        _clamp((close - sma20) / atr),
+        _clamp((close - sma50) / atr),
+        _clamp((sma20 - sma50) / atr),
+        rsi / 100.0 - 0.5,
+        (rsi - rsi3) / 100.0,
+        _clamp(macd_hist),
+        _clamp(bb_pb),
+        _clamp(bb_bw * 100.0),
+        _clamp(atr / atr_long - 1.0),
+        _clamp(body),
+        _clamp(wick),
+        math.sin(angle * hour / 24.0),
+        math.cos(angle * hour / 24.0),
+        math.sin(angle * dow / 7.0),
+        math.cos(angle * dow / 7.0),
+    ]
+    return [_clamp(v) for v in feats]
 
 
-def _build_dataset(candles: list[dict[str, Any]], lookback: int = 60) -> tuple[list[list[float]], list[int]]:
-    X, y = [], []
-    for i in range(lookback, len(candles) - 1):
-        window = candles[: i + 1]
+def _build_dataset(candles: list[dict[str, Any]], lookback: int = LOOKBACK, horizon: int = HORIZON_BARS):
+    X, y, bar_idx = [], [], []
+    for i in range(lookback, len(candles) - horizon):
+        window = candles[max(0, i - 90): i + 1]
         feats = _features_from_window(window)
         if feats is None:
             continue
-        label = 1 if float(candles[i + 1]["close"]) > float(candles[i]["close"]) else 0
+        c0 = float(candles[i]["close"])
+        c1 = float(candles[i + horizon]["close"])
+        if c1 == c0:
+            continue
         X.append(feats)
-        y.append(label)
-    return X, y
+        y.append(1 if c1 > c0 else 0)
+        bar_idx.append(i)
+    return X, y, bar_idx
 
 
-def _train_logistic(X: list[list[float]], y: list[int], lr: float = 0.1, epochs: int = 300) -> list[float]:
+def _fit_scaler(X: list[list[float]]) -> dict[str, list[float]]:
+    if not X:
+        return {"mean": [0.0], "std": [1.0]}
+    n = len(X[0])
+    mean = [sum(row[j] for row in X) / len(X) for j in range(n)]
+    std = [
+        max(math.sqrt(sum((row[j] - mean[j]) ** 2 for row in X) / len(X)), 1e-6)
+        for j in range(n)
+    ]
+    return {"mean": mean, "std": std}
+
+
+def _apply_scaler(X: list[list[float]], scaler: dict[str, list[float]] | None) -> list[list[float]]:
+    if not scaler or not X:
+        return X
+    mean = scaler.get("mean") or []
+    std = scaler.get("std") or []
+    if len(mean) != len(X[0]) or len(std) != len(X[0]):
+        return X
+    return [[_clamp((v - mean[j]) / std[j]) for j, v in enumerate(row)] for row in X]
+
+
+def _train_logistic(X: list[list[float]], y: list[int], lr: float = 0.05, epochs: int = 600, l2: float = 0.002) -> list[float]:
     if not X:
         return []
-    n_features = len(X[0])
+    Xs = _apply_scaler(X, _fit_scaler(X))
+    n_features = len(Xs[0])
     w = [0.0] * n_features
-    for _ in range(epochs):
+    m = len(Xs)
+    for epoch in range(epochs):
+        rate = lr / (1.0 + epoch * 0.002)
         grad = [0.0] * n_features
-        for xi, yi in zip(X, y):
-            z = sum(a * b for a, b in zip(w, xi))
-            p = _sigmoid(z)
+        for xi, yi in zip(Xs, y):
+            p = _sigmoid(sum(a * b for a, b in zip(w, xi)))
             err = p - yi
             for j in range(n_features):
                 grad[j] += err * xi[j]
-        m = len(X)
         for j in range(n_features):
-            w[j] -= lr * grad[j] / m
+            w[j] -= rate * (grad[j] / m + l2 * w[j])
     return w
 
 
-def _predict_proba(w: list[float], X: list[list[float]]) -> list[float]:
-    return [_sigmoid(sum(a * b for a, b in zip(w, xi))) for xi in X]
+def _predict_proba(w: list[float], X: list[list[float]], scaler: dict[str, list[float]] | None = None) -> list[float]:
+    Xs = _apply_scaler(X, scaler)
+    return [_sigmoid(sum(a * b for a, b in zip(w, xi))) for xi in Xs]
 
 
 def _metrics(y_true: list[int], probs: list[float]) -> dict[str, Any]:
@@ -96,7 +225,7 @@ def _metrics(y_true: list[int], probs: list[float]) -> dict[str, Any]:
     }
 
 
-def _chronological_split(X: list[list[float]], y: list[int]) -> dict[str, tuple[list[list[float]], list[int]]]:
+def _chronological_split(X: list[list[float]], y: list[int]):
     n = len(X)
     train_end = max(1, int(n * 0.7))
     val_end = max(train_end + 1, int(n * 0.85))
@@ -107,7 +236,7 @@ def _chronological_split(X: list[list[float]], y: list[int]) -> dict[str, tuple[
     }
 
 
-def train_baseline_model(db: Session, *, symbol: str, timeframe: str = "H1", limit: int = 1000) -> dict[str, Any]:
+def train_baseline_model(db: Session, *, symbol: str, timeframe: str = "H1", limit: int = 3000) -> dict[str, Any]:
     rows = (
         db.query(MarketCandle)
         .filter(MarketCandle.instrument_symbol == symbol, MarketCandle.timeframe == timeframe)
@@ -115,19 +244,20 @@ def train_baseline_model(db: Session, *, symbol: str, timeframe: str = "H1", lim
         .limit(limit)
         .all()
     )
-    candles = [{"timestamp": r.timestamp, "open": r.open, "high": r.high, "low": r.low, "close": r.close, "volume": r.volume, "instrument_symbol": r.symbol if False else symbol, "timeframe": timeframe} for r in rows]
+    candles = [{"timestamp": r.timestamp, "open": r.open, "high": r.high, "low": r.low, "close": r.close, "volume": r.volume} for r in rows]
     if len(candles) < 120:
         raise ValueError("Need at least 120 stored candles for baseline training/validation/test split")
 
-    X, y = _build_dataset(candles, lookback=60)
+    X, y, _ = _build_dataset(candles)
     if len(X) < 40:
         raise ValueError("Not enough usable feature rows after indicator warmup")
 
     splits = _chronological_split(X, y)
+    scaler = _fit_scaler(splits["train"][0])
     w = _train_logistic(*splits["train"])
     result_metrics = {}
     for name, (Xs, ys) in splits.items():
-        probs = _predict_proba(w, Xs) if Xs else []
+        probs = _predict_proba(w, Xs, scaler) if Xs else []
         result_metrics[name] = _metrics(ys, probs)
 
     version = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
@@ -135,12 +265,15 @@ def train_baseline_model(db: Session, *, symbol: str, timeframe: str = "H1", lim
     artifact_dir.mkdir(parents=True, exist_ok=True)
     artifact_path = artifact_dir / f"baseline_logreg_{symbol}_{timeframe}_{version}.json"
     artifact = {
-        "name": "baseline_direction_logreg",
+        "name": "horizon_direction_logreg",
         "version": version,
         "symbol": symbol,
         "timeframe": timeframe,
-        "algorithm": "logistic_regression_gd_pure_python",
-        "features": ["bias","close_vs_sma20","close_vs_sma50","close_vs_ema20","rsi_norm","macd_tanh","macd_hist_tanh","atr_pct"],
+        "algorithm": "l2_logistic_regression_standardized_pure_python",
+        "horizon_bars": HORIZON_BARS,
+        "min_edge": MIN_EDGE,
+        "features": FEATURE_NAMES,
+        "scaler": scaler,
         "weights": w,
         "metrics": result_metrics,
         "trained_at": datetime.now(timezone.utc).isoformat(),
@@ -149,15 +282,15 @@ def train_baseline_model(db: Session, *, symbol: str, timeframe: str = "H1", lim
     artifact_path.write_text(json.dumps(artifact, indent=2), encoding="utf-8")
 
     mv = ModelVersion(
-        name="baseline_direction_logreg",
+        name="horizon_direction_logreg",
         version=version,
         status="trained",
-        algorithm="logistic_regression_gd_pure_python",
+        algorithm="l2_logistic_regression_standardized_pure_python",
         symbol=symbol,
         timeframe=timeframe,
         metrics_json=json.dumps(result_metrics),
         artifact_path=str(artifact_path),
-        notes="Baseline only. Requires out-of-sample validation and profitability checks before any deployment consideration.",
+        notes="Multi-horizon standardized baseline. Requires out-of-sample validation and profitability checks before any deployment consideration.",
     )
     db.add(mv)
     db.commit()
@@ -169,6 +302,7 @@ def train_baseline_model(db: Session, *, symbol: str, timeframe: str = "H1", lim
         "version": version,
         "symbol": symbol,
         "timeframe": timeframe,
+        "horizon_bars": HORIZON_BARS,
         "metrics": result_metrics,
         "artifact_path": str(artifact_path),
         "status": mv.status,
@@ -185,22 +319,33 @@ def _walk_forward_returns(
     candles: list[dict[str, Any]],
     start: int,
     cost_bps: float,
+    horizon: int = HORIZON_BARS,
+    min_edge: float = MIN_EDGE,
 ) -> tuple[float, int]:
     equity = 1.0
     flips = 0
     prev_side = 0
-    for offset, p in enumerate(probs):
-        i = start + offset
-        if i + 1 >= len(candles):
+    k = 0
+    while k < len(probs):
+        p = probs[k]
+        i = start + k * horizon
+        if i + horizon >= len(candles):
             break
+        if abs(p - 0.5) < min_edge:
+            prev_side = 0
+            k += 1
+            continue
         side = 1 if p >= 0.5 else -1
         cost = 0.0
         if side != prev_side:
             flips += 1
             cost = cost_bps / 10000.0
             prev_side = side
-        bar_return = (float(candles[i + 1]["close"]) - float(candles[i]["close"])) / float(candles[i]["close"])
+        c0 = float(candles[i]["close"])
+        c1 = float(candles[i + horizon]["close"])
+        bar_return = (c1 - c0) / c0
         equity *= max(0.0, 1.0 + side * bar_return - cost)
+        k += 1
     return (equity - 1.0) * 100.0, flips
 
 
@@ -209,7 +354,7 @@ def evaluate_walk_forward(
     *,
     symbol: str,
     timeframe: str = "H1",
-    limit: int = 1000,
+    limit: int = 3000,
     train_window: int = 300,
     test_window: int = 100,
     max_folds: int = 4,
@@ -229,24 +374,28 @@ def evaluate_walk_forward(
          "low": float(r.low), "close": float(r.close), "volume": float(r.volume)}
         for r in rows
     ]
-    lookback = 60
-    X, y = _build_dataset(candles, lookback=lookback)
+    X, y, _ = _build_dataset(candles)
     if len(X) < train_window + test_window:
         raise ValueError("Not enough feature rows for walk-forward evaluation")
     cost_bps = _cost_per_flip_bps(spread_bps, slippage_bps, commission_bps)
+    embargo = HORIZON_BARS
     folds: list[dict[str, Any]] = []
     start = 0
-    while start + train_window + test_window <= len(X) and len(folds) < max_folds:
-        w = _train_logistic(X[start:start + train_window], y[start:start + train_window])
-        test_X = X[start + train_window:start + train_window + test_window]
-        test_y = y[start + train_window:start + train_window + test_window]
-        probs = _predict_proba(w, test_X)
-        net_pct, flips = _walk_forward_returns(probs, candles, lookback + start + train_window, cost_bps)
+    while start + train_window + embargo + test_window <= len(X) and len(folds) < max_folds:
+        train_X = X[start:start + train_window]
+        train_y = y[start:start + train_window]
+        scaler = _fit_scaler(train_X)
+        w = _train_logistic(train_X, train_y)
+        test_start = start + train_window + embargo
+        test_X = X[test_start:test_start + test_window]
+        test_y = y[test_start:test_start + test_window]
+        probs = _predict_proba(w, test_X, scaler)
+        net_pct, flips = _walk_forward_returns(probs, candles, start + test_start, cost_bps)
         m = _metrics(test_y, probs)
         folds.append({
             "index": len(folds) + 1,
             "train_start": start,
-            "test_start": start + train_window,
+            "test_start": test_start,
             "samples": m["samples"],
             "accuracy": m["accuracy"],
             "brier_score": m["brier_score"],
@@ -268,6 +417,8 @@ def evaluate_walk_forward(
         "ok": True,
         "symbol": symbol,
         "timeframe": timeframe,
+        "horizon_bars": HORIZON_BARS,
+        "min_edge": MIN_EDGE,
         "cost_bps_per_flip": round(cost_bps, 4),
         "folds": folds,
         "mean_accuracy": mean_accuracy,

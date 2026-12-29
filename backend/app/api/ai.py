@@ -13,7 +13,7 @@ router = APIRouter(prefix="/ai", tags=["ai"])
 class TrainRequest(BaseModel):
     symbol: str = Field(min_length=3, max_length=30)
     timeframe: str = Field(default="H1")
-    limit: int = Field(default=1000, ge=120, le=5000)
+    limit: int = Field(default=3000, ge=120, le=5000)
 
 
 @router.post("/train")
@@ -39,7 +39,7 @@ def validate_model(model_version_id: int, db: Session = Depends(get_db)):
 class WalkForwardRequest(BaseModel):
     symbol: str = Field(min_length=3, max_length=30)
     timeframe: str = Field(default="H1")
-    limit: int = Field(default=1000, ge=120, le=5000)
+    limit: int = Field(default=3000, ge=120, le=5000)
     train_window: int = Field(default=300, ge=60, le=2000)
     test_window: int = Field(default=100, ge=20, le=500)
     max_folds: int = Field(default=4, ge=1, le=10)

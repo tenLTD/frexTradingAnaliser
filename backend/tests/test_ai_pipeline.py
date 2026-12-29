@@ -1,4 +1,5 @@
-﻿from fastapi.testclient import TestClient
+﻿from datetime import datetime, timedelta, timezone
+from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -24,14 +25,14 @@ def make_client():
 def seed_candles(client):
     lines = ["timestamp,open,high,low,close,volume"]
     price = 1.1000
-    for i in range(160):
-        day = 1 + (i // 24)
-        hour = i % 24
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    for i in range(260):
+        ts = start + timedelta(hours=i)
         o = price
         c = price + (0.0004 if i % 2 == 0 else -0.0002)
         h = max(o, c) + 0.0002
         l = min(o, c) - 0.0002
-        lines.append(f"2026-01-{day:02d}T{hour:02d}:00:00Z,{o:.5f},{h:.5f},{l:.5f},{c:.5f},100")
+        lines.append(f"{ts.strftime('%Y-%m-%dT%H:%M:%SZ')},{o:.5f},{h:.5f},{l:.5f},{c:.5f},100")
         price = c
     r = client.post("/api/data/candles/import", json={"instrument_symbol":"EURUSD","timeframe":"H1","csv_text":"\n".join(lines),"source":"test"})
     assert r.status_code == 200
@@ -62,7 +63,7 @@ def test_walk_forward_endpoint_reports_cost_aware_folds():
     client = make_client()
     seed_candles(client)
     r = client.post('/api/ai/walk-forward', json={
-        'symbol': 'EURUSD', 'timeframe': 'H1', 'limit': 160,
+        'symbol': 'EURUSD', 'timeframe': 'H1', 'limit': 260,
         'train_window': 60, 'test_window': 30, 'max_folds': 2,
     })
     assert r.status_code == 200

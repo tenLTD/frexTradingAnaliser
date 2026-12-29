@@ -44,7 +44,7 @@ def _latest_signal(db: Session, symbol: str, timeframe: str) -> dict[str, Any]:
         return {"ok": False, "error": "Not enough candles for signal"}
     artifact = json.loads(Path(mv.artifact_path).read_text(encoding="utf-8"))
     weights = artifact.get("weights") or []
-    proba = _predict_proba(weights, [feats])[0] if weights else 0.5
+    proba = _predict_proba(weights, [feats], artifact.get("scaler"))[0] if weights else 0.5
     side = "BUY" if proba >= 0.5 else "SELL"
     return {"ok": True, "model_version_id": mv.id, "probability": round(proba, 6), "side": side, "latest_close": candles[-1]["close"]}
 
