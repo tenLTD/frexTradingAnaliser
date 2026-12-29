@@ -232,8 +232,9 @@ def _fundamental(db: Session) -> dict[str, Any]:
         if near:
             return {"status": "restricted", "bias": "neutral", "reason": "High-impact economic event within 1h"}
     news = db.query(NewsItem).order_by(NewsItem.published_at.desc()).limit(5).all()
-    if news:
-        return {"status": "available", "bias": "neutral", "events": len(news) + len(recent_high)}
+    events = db.query(EconomicEvent).order_by(EconomicEvent.timestamp.desc()).limit(5).all()
+    if news or events:
+        return {"status": "available", "bias": "neutral", "events": len(news) + len(events)}
     return {"status": "unavailable", "bias": "neutral", "reason": "No fundamental/news feed configured"}
 
 

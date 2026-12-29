@@ -126,6 +126,8 @@ def _store_news(db: Session, rows: list[dict[str, Any]], source: str) -> dict[st
 def _safe_fetch(db: Session, source: str, url: str, kind: str, headers: dict[str, str] | None = None) -> dict[str, Any]:
     try:
         data = _get_json(url, headers=headers)
+    except urllib.error.HTTPError as exc:
+        return {"ok": False, "source": source, "error": f"HTTP {exc.code}", "imported": 0, "skipped": 0}
     except (urllib.error.URLError, ValueError, TimeoutError) as exc:
         return {"ok": False, "source": source, "error": f"{exc.__class__.__name__}", "imported": 0, "skipped": 0}
     if isinstance(data, dict) and data.get("error"):
@@ -150,8 +152,8 @@ def sync_finnhub_news(db: Session, api_key: str | None = None) -> dict[str, Any]
 
 def sync_gdelt_news(db: Session) -> dict[str, Any]:
     params = urllib.parse.urlencode({
-        "query": "(forex OR \"central bank\" OR inflation OR NFP OR CPI) sourcelang:eng",
-        "mode": "artlist", "format": "json", "maxrecords": 20, "timespan": "6h",
+        "query": "(forex OR inflation OR FOMC OR payrolls)",
+        "mode": "artlist", "format": "json", "maxrecords": 20, "timespan": "6h", "sort": "datedesc",
     })
     return _safe_fetch(db, "gdelt", f"https://api.gdeltproject.org/api/v2/doc/doc?{params}", "news")
 
