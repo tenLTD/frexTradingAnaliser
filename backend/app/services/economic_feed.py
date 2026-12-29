@@ -1,12 +1,11 @@
 from __future__ import annotations
 
-import json
 import threading
-import urllib.error
+import time
 import urllib.parse
-import urllib.request
 from datetime import datetime, timezone
 from typing import Any
+import httpx
 from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.database.models import EconomicEvent, NewsItem
@@ -14,10 +13,22 @@ from app.database.session import SessionLocal
 from app.services.audit import log_event
 
 
+try:
+    import certifi
+    _CA_BUNDLE: Any = certifi.where()
+except ImportError:
+    _CA_BUNDLE = True
+
+_COOLDOWN_SECONDS = 900
+_LAST_SUCCESS: dict[str, float] = {}
+
+
 def _get_json(url: str, timeout: int = 15, headers: dict[str, str] | None = None) -> Any:
-    req = urllib.request.Request(url, headers={"User-Agent": "frexTradingAnaliser/1.0", **(headers or {})})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    with httpx.Client(timeout=timeout, follow_redirects=True, verify=_CA_BUNDLE,
+                      headers={"User-Agent": "frexTradingAnaliser/1.0", **(headers or {})}) as client:
+        resp = client.get(url)
+        resp.raise_for_status()
+        return resp.json()
 
 
 def _parse_timestamp(raw: Any) -> datetime | None:
@@ -124,18 +135,22 @@ def _store_news(db: Session, rows: list[dict[str, Any]], source: str) -> dict[st
 
 
 def _safe_fetch(db: Session, source: str, url: str, kind: str, headers: dict[str, str] | None = None) -> dict[str, Any]:
+    now = time.monotonic()
+    if now - _LAST_SUCCESS.get(source, 0) < _COOLDOWN_SECONDS:
+        return {"ok": True, "source": source, "imported": 0, "skipped": 0, "cached": True}
     try:
         data = _get_json(url, headers=headers)
-    except urllib.error.HTTPError as exc:
-        return {"ok": False, "source": source, "error": f"HTTP {exc.code}", "imported": 0, "skipped": 0}
-    except (urllib.error.URLError, ValueError, TimeoutError) as exc:
-        reason = getattr(exc, "reason", None)
-        detail = str(reason).split("&")[0] if reason else exc.__class__.__name__
+    except httpx.HTTPStatusError as exc:
+        return {"ok": False, "source": source, "error": f"HTTP {exc.response.status_code}", "imported": 0, "skipped": 0}
+    except (httpx.RequestError, ValueError, TimeoutError) as exc:
+        detail = str(exc).split("&")[0][:180]
         return {"ok": False, "source": source, "error": f"{exc.__class__.__name__}: {detail}", "imported": 0, "skipped": 0}
     if isinstance(data, dict) and data.get("error"):
         return {"ok": False, "source": source, "error": str(data["error"]), "imported": 0, "skipped": 0}
     rows = _extract_rows(data, ("economicCalendar", "data", "events", "articles", "results", "items"))
-    return _store_events(db, rows, source) if kind == "events" else _store_news(db, rows, source)
+    result = _store_events(db, rows, source) if kind == "events" else _store_news(db, rows, source)
+    _LAST_SUCCESS[source] = now
+    return result
 
 
 def sync_finnhub_calendar(db: Session, api_key: str | None = None) -> dict[str, Any]:
@@ -191,6 +206,7 @@ _FEED_THREAD: threading.Thread | None = None
 
 
 def _feed_worker(interval: int) -> None:
+    _FEED_STOP.wait(10)
     while not _FEED_STOP.is_set():
         try:
             db = SessionLocal()
