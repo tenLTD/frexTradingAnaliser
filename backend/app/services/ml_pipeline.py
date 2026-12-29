@@ -17,6 +17,7 @@ FEATURE_NAMES = [
     "rsi14_norm", "rsi14_slope", "macd_hist_atr",
     "bb_percent_b", "bb_bandwidth", "vol_ratio",
     "body_atr", "wick_imbalance_atr",
+    "h4_trend_atr", "d1_trend_atr", "tf_alignment",
     "hour_sin", "hour_cos", "dow_sin", "dow_cos",
 ]
 
@@ -114,6 +115,12 @@ def _features_from_window(candles: list[dict[str, Any]]) -> list[float] | None:
     body = (close - float(candles[-1]["open"])) / atr
     wick = ((highs[-1] - max(close, float(candles[-1]["open"]))) -
             (min(close, float(candles[-1]["open"])) - lows[-1])) / atr
+    h4_closes = [closes[k] for k in range(len(closes) - 4, -1, -4)][::-1]
+    d1_closes = [closes[k] for k in range(len(closes) - 24, -1, -24)][::-1]
+    atr_rel = atr / close
+    h4_trend = _clamp((h4_closes[-1] - h4_closes[-5]) / h4_closes[-5] / atr_rel) if len(h4_closes) >= 5 else 0.0
+    d1_trend = _clamp((d1_closes[-1] - d1_closes[-3]) / d1_closes[-3] / atr_rel) if len(d1_closes) >= 3 else 0.0
+    tf_align = _clamp(math.copysign(1.0, h4_trend) * math.copysign(1.0, d1_trend)) if h4_trend and d1_trend else 0.0
     hour, dow = _timestamp_parts(candles[-1].get("timestamp"))
     angle = 2.0 * math.pi
     feats = [
@@ -134,6 +141,9 @@ def _features_from_window(candles: list[dict[str, Any]]) -> list[float] | None:
         _clamp(atr / atr_long - 1.0),
         _clamp(body),
         _clamp(wick),
+        h4_trend,
+        d1_trend,
+        tf_align,
         math.sin(angle * hour / 24.0),
         math.cos(angle * hour / 24.0),
         math.sin(angle * dow / 7.0),
@@ -145,7 +155,7 @@ def _features_from_window(candles: list[dict[str, Any]]) -> list[float] | None:
 def _build_dataset(candles: list[dict[str, Any]], lookback: int = LOOKBACK, horizon: int = HORIZON_BARS):
     X, y, bar_idx = [], [], []
     for i in range(lookback, len(candles) - horizon):
-        window = candles[max(0, i - 90): i + 1]
+        window = candles[max(0, i - 120): i + 1]
         feats = _features_from_window(window)
         if feats is None:
             continue
@@ -361,6 +371,7 @@ def evaluate_walk_forward(
     spread_bps: float = 1.0,
     slippage_bps: float = 0.2,
     commission_bps: float = 0.5,
+    horizon: int = HORIZON_BARS,
 ) -> dict[str, Any]:
     rows = (
         db.query(MarketCandle)
@@ -374,11 +385,11 @@ def evaluate_walk_forward(
          "low": float(r.low), "close": float(r.close), "volume": float(r.volume)}
         for r in rows
     ]
-    X, y, _ = _build_dataset(candles)
+    X, y, _ = _build_dataset(candles, horizon=horizon)
     if len(X) < train_window + test_window:
         raise ValueError("Not enough feature rows for walk-forward evaluation")
     cost_bps = _cost_per_flip_bps(spread_bps, slippage_bps, commission_bps)
-    embargo = HORIZON_BARS
+    embargo = horizon
     folds: list[dict[str, Any]] = []
     start = 0
     while start + train_window + embargo + test_window <= len(X) and len(folds) < max_folds:
@@ -390,7 +401,7 @@ def evaluate_walk_forward(
         test_X = X[test_start:test_start + test_window]
         test_y = y[test_start:test_start + test_window]
         probs = _predict_proba(w, test_X, scaler)
-        net_pct, flips = _walk_forward_returns(probs, candles, start + test_start, cost_bps)
+        net_pct, flips = _walk_forward_returns(probs, candles, start + test_start, cost_bps, horizon=horizon)
         m = _metrics(test_y, probs)
         folds.append({
             "index": len(folds) + 1,
@@ -417,7 +428,7 @@ def evaluate_walk_forward(
         "ok": True,
         "symbol": symbol,
         "timeframe": timeframe,
-        "horizon_bars": HORIZON_BARS,
+        "horizon_bars": horizon,
         "min_edge": MIN_EDGE,
         "cost_bps_per_flip": round(cost_bps, 4),
         "folds": folds,
@@ -427,6 +438,25 @@ def evaluate_walk_forward(
         "total_folds": len(folds),
         "consistent": consistent,
         "disclaimer": "Walk-forward statistical check net of explicit costs. Not a profitability guarantee or live-trading approval.",
+    }
+
+
+def research_horizons(db: Session, *, symbol: str, timeframe: str = "H1", limit: int = 5000) -> dict[str, Any]:
+    results = []
+    for horizon in (1, 3, 5, 10):
+        try:
+            results.append(evaluate_walk_forward(
+                db, symbol=symbol, timeframe=timeframe, limit=limit,
+                train_window=300, test_window=100, max_folds=4, horizon=horizon,
+            ))
+        except ValueError as exc:
+            results.append({"ok": False, "horizon_bars": horizon, "error": str(exc)})
+    return {
+        "ok": True,
+        "symbol": symbol,
+        "timeframe": timeframe,
+        "horizons": results,
+        "disclaimer": "Predefined honest horizon sweep on stored candles, net of explicit costs. No cherry-picking, no profitability guarantee.",
     }
 
 

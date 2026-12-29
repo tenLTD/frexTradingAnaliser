@@ -4,7 +4,7 @@ from pydantic import BaseModel, Field
 from app.database.session import get_db
 from app.database.models import Instrument
 from app.services.data_sources import ensure_seed_data
-from app.services.ml_pipeline import train_baseline_model, list_model_versions, validate_baseline_model, evaluate_walk_forward
+from app.services.ml_pipeline import train_baseline_model, list_model_versions, validate_baseline_model, evaluate_walk_forward, research_horizons
 
 
 router = APIRouter(prefix="/ai", tags=["ai"])
@@ -63,6 +63,15 @@ def walk_forward(payload: WalkForwardRequest, db: Session = Depends(get_db)):
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/research")
+def research(payload: WalkForwardRequest, db: Session = Depends(get_db)):
+    ensure_seed_data(db)
+    sym = payload.symbol.upper().strip()
+    if not db.query(Instrument).filter(Instrument.symbol == sym).first():
+        raise HTTPException(status_code=404, detail="Instrument not found")
+    return research_horizons(db, symbol=sym, timeframe=payload.timeframe, limit=payload.limit)
 
 
 @router.get("/models")
