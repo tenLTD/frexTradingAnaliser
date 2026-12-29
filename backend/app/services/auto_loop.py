@@ -347,3 +347,179 @@ def demo_loop_status() -> dict[str, Any]:
     thread = _LOOP_THREAD
     return {"ok": True, "running": bool(thread is not None and thread.is_alive()),
             "interval_seconds": settings.demo_loop_interval_seconds, "last_run": _LOOP_LAST_RUN}
+
+
+def run_live_auto_once(
+    db: Session,
+    *,
+    symbol: str = "EURUSD",
+    timeframe: str = "H1",
+    config=settings,
+) -> dict[str, Any]:
+    sym = symbol.upper().strip()
+    tf = timeframe.upper().strip()
+    emergency = is_emergency_stop_active(db)
+    robot_status = get_robot_status(db)
+    status = mt5_adapter.status()
+    positions = mt5_adapter.get_positions() if status.get("connected") else {"ok": False, "positions": []}
+    reconciliation = (
+        reconcile_mt5_positions(db, positions.get("positions", []))
+        if positions.get("ok")
+        else {"ok": False, "consistent": False, "untracked_in_db": [], "missing_in_mt5": []}
+    )
+    monitor = monitor_mt5(
+        db, status, positions, reconciliation,
+        max_daily_loss_pct=config.max_daily_loss_pct,
+        max_open_positions=config.max_open_positions,
+        require_stops=config.require_stop_loss_take_profit,
+        emergency_stop=emergency,
+    )
+    result: dict[str, Any] = {
+        "ok": True, "mode": "live", "robot_status": robot_status,
+        "symbol": sym, "timeframe": tf, "action": "none", "decision": None,
+        "order": None, "blocked_reasons": [],
+        "disclaimer": "Autonomous live cycle under explicit owner approval. No profit guarantee.",
+    }
+    guards = {
+        "robot_running": robot_status == "Running",
+        "emergency_stop_clear": not emergency,
+        "live_mode": config.trading_mode == "live",
+        "live_enabled": bool(config.live_trading_enabled),
+        "automation_enabled": bool(config.automation_enabled),
+        "owner_approved": bool(config.live_owner_approved),
+        "mt5_connected": bool(status.get("connected")),
+        "live_mt5_account": (status.get("account") or {}).get("trade_mode") == "live",
+        "reconciliation_consistent": bool(reconciliation.get("consistent")),
+        "no_monitor_alerts": not monitor.get("should_stop") and not monitor.get("alerts"),
+    }
+    blocked = [k for k, v in guards.items() if not v]
+    result["checks"] = guards
+    if blocked:
+        result["blocked_reasons"] = blocked
+        return result
+
+    ctx = mt5_adapter.get_market_context(sym)
+    if not ctx.get("ok"):
+        result["blocked_reasons"] = ["market_context_unavailable", ctx.get("error", "")]
+        return result
+    rates = mt5_adapter.get_rates(sym, tf, 240)
+    if not rates.get("ok"):
+        result["blocked_reasons"] = ["rates_unavailable", rates.get("error", "")]
+        return result
+    candles = [
+        {"timestamp": c["time"], "open": c["open"], "high": c["high"],
+         "low": c["low"], "close": c["close"], "volume": c["tick_volume"]}
+        for c in rates["candles"]
+    ]
+    decision = analyze_setup(
+        db, symbol=sym, timeframe=tf, candles=candles,
+        spread=ctx["spread"], allow_unavailable_fundamental=False,
+        min_confirmations=config.live_min_confirmations,
+    )
+    result["decision"] = decision
+    candle_key = int(candles[-1]["timestamp"]) if candles else 0
+    if decision["action"] not in {"BUY", "SELL"} or monitor.get("should_stop"):
+        result["action"] = decision["action"] if decision["action"] != "WAIT" else "wait"
+        return result
+
+    idempotency_key = f"live-auto:{sym}:{tf}:{candle_key}:{decision['action']}"
+    if db.query(Order).filter(Order.idempotency_key == idempotency_key).first() is not None:
+        result["action"] = "duplicate_candle_skipped"
+        return result
+
+    account = status["account"]
+    entry = float(ctx["ask"] if decision["action"] == "BUY" else ctx["bid"])
+    plan = decision["plan"]
+    sl = float(plan["stop_loss"])
+    tp = float(plan["take_profit"])
+    volume = _size_volume(ctx, float(account["equity"]), config.risk_per_trade_pct, entry, sl)
+    if volume is None:
+        result["blocked_reasons"] = ["position_size_below_min_lot"]
+        return result
+    order = mt5_adapter.place_live_order(
+        sym, decision["action"], volume, sl, tp, emergency_stop=emergency,
+    )
+    result["order"] = order
+    result["action"] = "order_submitted" if order.get("ok") else "order_rejected"
+    if order.get("ok"):
+        db.add(Order(
+            created_at=datetime.now(timezone.utc), symbol=sym, timeframe=tf,
+            side=decision["action"], order_type="market", quantity=volume,
+            requested_price=entry, stop_loss=sl, take_profit=tp,
+            status="filled", mode="live", broker=str(account.get("server", "mt5_live")),
+            reason="auto_live_decision", idempotency_key=idempotency_key, is_simulated=False,
+        ))
+        db.commit()
+    log_event(db, component="auto_loop", action="live_cycle", message="Autonomous live cycle evaluated",
+              details={"action": decision["action"], "confidence": decision["confidence"],
+                       "strategy": decision["strategy"], "order_ok": bool(order.get("ok"))})
+    return result
+
+
+def run_live_auto_scan(db: Session, *, config=settings) -> dict[str, Any]:
+    for tf in LOOP_TIMEFRAMES:
+        for sym in DEFAULT_SCAN_SYMBOLS:
+            r = run_live_auto_once(db, symbol=sym, timeframe=tf, config=config)
+            if r.get("action") == "order_submitted":
+                return {"ok": True, "mode": "live", "selected": f"{sym.upper()} {tf.upper()}", "detail": r}
+    return {"ok": True, "mode": "live", "selected": None}
+
+
+_LIVE_LOCK = threading.Lock()
+_LIVE_STOP = threading.Event()
+_LIVE_THREAD: threading.Thread | None = None
+_LIVE_LAST_RUN: dict[str, Any] = {"at": None, "selected": None, "error": None}
+
+
+def _live_loop_worker(interval: int) -> None:
+    while not _LIVE_STOP.is_set():
+        try:
+            db = SessionLocal()
+            try:
+                if get_robot_status(db) != "Running" or is_emergency_stop_active(db):
+                    continue
+                scan = run_live_auto_scan(db)
+                _LIVE_LAST_RUN["at"] = datetime.now(timezone.utc).isoformat()
+                _LIVE_LAST_RUN["selected"] = scan.get("selected")
+                _LIVE_LAST_RUN["error"] = None
+            finally:
+                db.close()
+        except Exception as exc:
+            _LIVE_LAST_RUN["at"] = datetime.now(timezone.utc).isoformat()
+            _LIVE_LAST_RUN["error"] = exc.__class__.__name__
+        _LIVE_STOP.wait(max(5, interval))
+
+
+def start_live_loop(config=settings) -> dict[str, Any]:
+    global _LIVE_THREAD
+    if not (
+        config.trading_mode == "live"
+        and config.live_trading_enabled
+        and config.automation_enabled
+        and config.live_owner_approved
+    ):
+        return {"ok": False, "error": "Live loop requires TRADING_MODE=live, LIVE_TRADING_ENABLED=true, AUTOMATION_ENABLED=true and LIVE_OWNER_APPROVED=true"}
+    with _LIVE_LOCK:
+        if _LIVE_THREAD is not None and _LIVE_THREAD.is_alive():
+            return {"ok": True, "running": True, "interval_seconds": config.demo_loop_interval_seconds}
+        _LIVE_STOP.clear()
+        _LIVE_THREAD = threading.Thread(
+            target=_live_loop_worker, args=(config.demo_loop_interval_seconds,),
+            name="frex-live-auto-loop", daemon=True,
+        )
+        _LIVE_THREAD.start()
+        return {"ok": True, "running": True, "interval_seconds": config.demo_loop_interval_seconds}
+
+
+def stop_live_loop() -> dict[str, Any]:
+    global _LIVE_THREAD
+    with _LIVE_LOCK:
+        _LIVE_STOP.set()
+        _LIVE_THREAD = None
+        return {"ok": True, "running": False}
+
+
+def live_loop_status() -> dict[str, Any]:
+    thread = _LIVE_THREAD
+    return {"ok": True, "running": bool(thread is not None and thread.is_alive()),
+            "interval_seconds": settings.demo_loop_interval_seconds, "last_run": _LIVE_LAST_RUN}

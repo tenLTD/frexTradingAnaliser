@@ -11,7 +11,8 @@ from app.services.paper_broker import place_paper_market_order, close_paper_posi
 from app.services.system_state import is_emergency_stop_active
 from app.schemas.trading import PaperOrderCreate, OrderOut, PositionOut, TradeOut
 from app.services.auto_loop import (evaluate_auto_decision, run_demo_auto_once, run_demo_auto_scan,
-                                    start_demo_loop, stop_demo_loop, demo_loop_status)
+                                    start_demo_loop, stop_demo_loop, demo_loop_status,
+                                    start_live_loop, stop_live_loop, live_loop_status)
 from app.services.decision_engine import analyze_setup
 from app.services.mt5_adapter import mt5_adapter
 from app.services.system_state import get_robot_status, is_emergency_stop_active, set_robot_status
@@ -234,6 +235,28 @@ def auto_stop(db: Session = Depends(get_db)):
 @router.get("/auto/loop")
 def auto_loop_get():
     return demo_loop_status()
+
+
+@router.post("/auto/live/start")
+def auto_live_start(db: Session = Depends(get_db)):
+    stop_demo_loop()
+    loop = start_live_loop()
+    if not loop.get("ok"):
+        return loop
+    status = set_robot_status(db, "Running")
+    return {"ok": True, **status, "loop": loop}
+
+
+@router.post("/auto/live/stop")
+def auto_live_stop(db: Session = Depends(get_db)):
+    loop = stop_live_loop()
+    status = set_robot_status(db, "Stopped")
+    return {"ok": True, **status, "loop": loop}
+
+
+@router.get("/auto/live/loop")
+def auto_live_loop_get():
+    return live_loop_status()
 
 
 @router.get("/auto/decision")

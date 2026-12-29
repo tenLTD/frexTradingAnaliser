@@ -25,7 +25,7 @@ from app.api.data_samples import router as data_samples_router
 from app.api.mt5 import router as mt5_router
 
 from app.services.data_sources import ensure_seed_data
-from app.services.auto_loop import start_demo_loop, stop_demo_loop
+from app.services.auto_loop import start_demo_loop, stop_demo_loop, start_live_loop, stop_live_loop
 from app.services.economic_feed import start_economic_sync_loop, stop_economic_sync_loop
 from app.services.system_state import get_robot_status
 
@@ -75,7 +75,15 @@ def create_app() -> FastAPI:
         try:
             ensure_seed_data(db)
             if get_robot_status(db) == "Running":
-                start_demo_loop()
+                if (
+                    settings.trading_mode == "live"
+                    and settings.live_trading_enabled
+                    and settings.automation_enabled
+                    and settings.live_owner_approved
+                ):
+                    start_live_loop()
+                else:
+                    start_demo_loop()
         finally:
             db.close()
         start_economic_sync_loop()
@@ -83,6 +91,7 @@ def create_app() -> FastAPI:
     @app.on_event("shutdown")
     def on_shutdown() -> None:
         stop_demo_loop()
+        stop_live_loop()
         stop_economic_sync_loop()
 
     app.include_router(system_router, prefix="/api")
