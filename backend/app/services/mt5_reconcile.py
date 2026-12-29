@@ -19,13 +19,12 @@ def _ticket_from_reason(reason: str | None) -> str | None:
 def reconcile_mt5_positions(db: Session, mt5_positions: list[dict[str, Any]]) -> dict[str, Any]:
     mt5_tickets = {str(p["ticket"]) for p in mt5_positions}
     db_orders = db.query(Order).filter(
-        Order.mode == "demo",
-        Order.broker == "mt5_demo",
+        Order.mode.in_(["demo", "live"]),
         Order.status == "filled",
     ).all()
     db_tickets = {ticket for order in db_orders if (ticket := _ticket_from_reason(order.reason))}
     closed_tickets: set[str] = set()
-    for event in db.query(AuditLog).filter(AuditLog.action == "demo_position_closed").all():
+    for event in db.query(AuditLog).filter(AuditLog.action.in_(["demo_position_closed", "live_position_closed"])).all():
         if event.details_json:
             try:
                 data = json.loads(event.details_json)
